@@ -720,13 +720,20 @@ func (r *Registry) templatePath(id string) string {
 	return filepath.Join(r.config.State, "bases", id, "git-template")
 }
 
-// gitdirInside reports whether b's repository keeps its git directory inside folder
-// root, where the watcher sees commits, index and ref updates; captures of a linked
-// work tree are not reused. A folder outside any repository has none to watch.
+// gitdirInside reports whether b's repository, and each nested one whose private git
+// directory checkouts get, keeps its git directory inside folder root, where the
+// watcher sees commits, index and ref updates; captures of a linked work tree are
+// not reused. A folder outside any repository has none to watch.
 func gitdirInside(b *baseRecord, root string) bool {
 	repo := b.view.Domains().Repo("")
 	if repo == nil {
 		return true
+	}
+	for _, sub := range submodules(b.view) {
+		nested := b.view.Domains().Repo(sub.Path)
+		if nested == nil || !inside(root, nested.GitDir) || !inside(root, nested.CommonDir) {
+			return false
+		}
 	}
 	return inside(root, repo.GitDir) && inside(root, repo.CommonDir)
 }

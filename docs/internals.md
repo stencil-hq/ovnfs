@@ -127,6 +127,8 @@ size and inode of every walked entry) is hashed as the capture walks, so the
 check costs no second pass over the folder. Private git directories remain
 independent. Revision/take captures, nested repositories, linked worktrees,
 busy repositories and captures whose identity cannot be proved are not reused.
+Nor is a capture with a nested repository whose git directory lies outside the
+folder, where the watcher would miss its commits.
 Simultaneous first captures can still create distinct bases.
 
 Hashing a snapshot reads and writes only the trees along its changed paths.

@@ -24,8 +24,9 @@ type Repo struct {
 	Head  string `json:"head,omitempty"`  // HEAD commit at capture; "" when unborn
 	Index string `json:"index,omitempty"` // index copy taken at capture; "" reads the live index
 	// Module places an absorbed submodule's private git directory below the root's
-	// ("modules/<name>", nested as git nests them, see git.Repo.ModuleDir); "" for
-	// the root and for nested repositories whose .git stays a local copy.
+	// ("modules/<name>", nested as git nests them, see git.Repo.ModuleDir), and that
+	// of a nested repository whose .git leads outside the folder (externalModule);
+	// "" for the root and for nested repositories whose .git stays a local copy.
 	Module string `json:"module,omitempty"`
 }
 
@@ -252,7 +253,7 @@ func (d *Domains) Repo(p string) *git.Repo {
 }
 
 // Module returns Repo.Module of the opened repository whose work tree is p, "" for
-// any path that is not an absorbed submodule.
+// any path whose repository gets no private git directory below the root's.
 func (d *Domains) Module(p string) string {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -266,16 +267,28 @@ func (d *Domains) Module(p string) string {
 
 // moduleOf returns Repo.Module for repo, opened at root-relative path p: where its
 // private git directory goes below the root's when it is a submodule absorbed into
-// the root or into a submodule that is itself absorbed, else "".
+// the root or into a repository that gets one itself, or when its .git leads outside
+// the folder, else "". Without a root repository there is nowhere to put it.
 func (d *Domains) moduleOf(p string, repo *git.Repo) string {
-	parent := d.For(p)
-	if parent.repo == nil || (parent.path != "" && parent.module == "") {
+	if !d.RootIsRepo() {
 		return ""
 	}
-	if m := parent.repo.ModuleDir(repo); m != "" {
-		return path.Join(parent.module, m)
+	parent := d.For(p)
+	if parent.path == "" || parent.module != "" {
+		if m := parent.repo.ModuleDir(repo); m != "" {
+			return path.Join(parent.module, m)
+		}
+	}
+	if d.external(p) {
+		return externalModule(p)
 	}
 	return ""
+}
+
+// withheld reports whether checkouts show no .git in root-relative directory p: it
+// leads outside the folder, and no private git directory replaces it.
+func (d *Domains) withheld(p string) bool {
+	return p != "" && d.RootIsRepo() && d.Module(p) == "" && d.external(p)
 }
 
 // RepoOf returns the repository whose facts apply to p, nil outside any repository.

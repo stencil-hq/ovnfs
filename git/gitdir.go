@@ -103,6 +103,16 @@ func (r *Repo) MakeGitdir(gitdir, objects, index string) error {
 			return err
 		}
 	}
+	// The folder's work tree may be recorded here instead of in config.
+	local := filepath.Join(gitdir, "config.worktree")
+	if data, err := os.ReadFile(local); err == nil {
+		edited := editConfig(string(data), "core", nil, "worktree", "bare")
+		if err := os.WriteFile(local, []byte(edited), 0o644); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	// Empty directories hold no refs, and ref deletions leave many behind.
 	if err := copyFiles(filepath.Join(r.CommonDir, "refs"), filepath.Join(gitdir, "refs")); err != nil {
 		return err

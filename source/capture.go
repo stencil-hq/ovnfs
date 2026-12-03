@@ -312,17 +312,24 @@ func (w *walker) dir(ctx context.Context, rel string) (bool, error) {
 			continue // the jj adapter's: each checkout gets a workspace of its own
 		}
 		if name == ".git" {
-			// The git adapter owns .git: the root's and an absorbed submodule's are
-			// replaced by private git directories; any other nested repository's
-			// stays as a frozen local copy-on-write root.
+			// The git adapter owns .git: the root's, an absorbed submodule's and one
+			// leading outside the folder are replaced by private git directories; any
+			// other nested repository's stays as a frozen local copy-on-write root. One
+			// that leads outside but could not be replaced is hidden, since git in every
+			// checkout would write the repository it names.
+			class := rules.Local
+			if w.domains.withheld(rel) {
+				class = rules.Hidden
+				w.warn(fmt.Sprintf("%s: its .git leads outside the folder to a repository that cannot be read; checkouts show none", rel))
+			}
 			if (rel != "" || !w.domains.RootIsRepo()) && w.domains.Module(rel) == "" {
 				if info, err := e.Info(); err == nil {
 					info = hostfile.Linked(info, w.o.Root, p)
-					w.identity.stat(p, rules.Local, info, keyOf(info))
+					w.identity.stat(p, class, info, keyOf(info))
 				} else {
 					w.unproven = true
 				}
-				w.root(p, rules.Local, nil, fileKey{})
+				w.root(p, class, nil, fileKey{})
 			}
 			continue
 		}

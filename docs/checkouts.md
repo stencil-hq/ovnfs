@@ -44,8 +44,21 @@ hooks written through a hooks link (see below) land there. A fork
 or a checkout from a snapshot points every submodule `.git` at its own private
 git directory, wherever the submodule was moved, and a deinitialized submodule
 stays without one.
-Submodules absorbed into such a submodule work the same way. Other nested
-repositories keep their `.git` as a frozen copy-on-write directory, even
+Submodules absorbed into such a submodule work the same way.
+
+A nested repository whose `.git` leads outside the folder gets a private git
+directory the same way, below the checkout's at `modules/.ovnfs-nested/`: a
+linked work tree (`git worktree add`), `git init --separate-git-dir`, or a
+`.git` that is a symlink. It starts from the HEAD, index, refs and config the
+repository has when the checkout opens; commits, index entries, refs and stashes
+made in the checkout stay there. The folder's watcher does not see such a
+repository's git directory, so each checkout of the folder gets a fresh capture.
+One whose repository cannot be read has no `.git` in checkouts, with a warning.
+This needs the folder to be a repository itself, and the nested repository to be
+source: the gitfile of one below an ignored directory is served with it, and
+still leads to the folder's.
+
+Other nested repositories keep their `.git` as a frozen copy-on-write directory, even
 when other local paths are virtual. A `--rev`
 checkout starts with empty submodule directories; `git submodule update --init`
 inside it clones them into its private git directory.
@@ -68,7 +81,8 @@ folder's hooks directory (`.git/hooks`, or the common git directory's when the
 folder is a linked worktree), so `pre-commit`, `commit-msg`, `post-checkout`
 and the other hooks run in a checkout as they do in a linked worktree of the
 folder. An absorbed submodule's private git directory links to the
-submodule's own `.git/modules/<name>/hooks`. A `core.hooksPath` set globally,
+submodule's own `.git/modules/<name>/hooks`, and that of a nested repository
+whose `.git` leads outside the folder to that repository's. A `core.hooksPath` set globally,
 or in the repository before the checkout was opened, takes precedence, as it
 does in the folder. Checkouts get the link when they are created and, those
 opened before the setting was on or before the folder had hooks, when the
