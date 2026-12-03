@@ -563,6 +563,9 @@ type StopArgs struct {
 	// the same port and file handles, so restart keeps open files and working
 	// directories inside it. FUSE and WinFsp mounts end with the daemon anyway.
 	KeepMount bool `json:"keep_mount,omitempty"`
+	// HandoffNFS transfers the retained Unix NFS listener to the restarting
+	// CLI. It requires KeepMount and the daemon's "stop.handoff_nfs" feature.
+	HandoffNFS bool `json:"handoff_nfs,omitempty"`
 }
 
 // ProfileArgs captures one Go runtime profile from the running daemon.
