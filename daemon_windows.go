@@ -3,6 +3,10 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net"
+	"os"
 	"syscall"
 	"unsafe"
 
@@ -43,4 +47,12 @@ func mayLeaveJob() bool {
 		return false
 	}
 	return info.BasicLimitInformation.LimitFlags&windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0
+}
+
+func handoffNFSListener(context.Context, string, *localNFSListener) error {
+	return errors.ErrUnsupported
+}
+
+func receiveNFSListener(*net.UnixListener) (*os.File, error) {
+	return nil, errors.ErrUnsupported
 }

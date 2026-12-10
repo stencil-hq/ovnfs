@@ -209,14 +209,15 @@ records and walks trees in place, so its peak memory grows by a bit per object
 plus the ids of loose objects. Indexes written by releases before sorted
 indexes are rewritten sorted when the store opens.
 
-On restart the server binds its persisted port, or the NFS socket a macOS mount
-dials, and serves before touching the mount path, so hard-mounted NFS I/O
-resumes with existing handles and cwd.
-`restart` initially leaves an NFS or SMB mount in place (`stop` with
-`keep_mount`): the old daemon cuts its file connections before it closes the
-export, and the client retries until the new one serves. The new daemon keeps
-a compatible mount; mismatched macOS NFS parameters force a fresh mount, with
-5 s deadlines per inspection, unmount and mount command. That replacement may
+On restart the server starts serving on the same endpoint before touching the
+mount path. `restart` initially leaves an NFS or SMB mount in place (`stop`
+with `keep_mount`): the old daemon cuts its file connections before it closes
+the export, and the client retries until the new one serves. When both builds
+support handoff, the macOS NFS socket path stays bound until the new daemon
+replaces the listener, so the kernel need not reconnect to a missing socket.
+The new daemon keeps a compatible mount; mismatched macOS NFS parameters
+force a fresh mount, with 5 s deadlines per inspection, unmount and mount
+command. That replacement may
 invalidate open handles and lose unflushed client writes. A configured change
 between NFS and SMB likewise replaces the retained mount. With SMB write caching,
 the old daemon first excludes new write leases and drains existing client caches;

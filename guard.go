@@ -105,7 +105,7 @@ func (cmd *guardCmd) Run(c *cli) error {
 			return lockDaemon(state)
 		},
 		start: func() error {
-			client, _, err := spawnDaemon(c.ctx, state, mount, nil)
+			client, _, err := spawnDaemon(c.ctx, state, mount, nil, nil)
 			if err == nil {
 				client.Close()
 			}

@@ -40,6 +40,31 @@ func socketPath(state string) string { return filepath.Join(state, "admin.sock")
 // nfsSocket is where a macOS daemon serves NFS to its mount (see mountLocal).
 func nfsSocket(state string) string { return filepath.Join(state, "nfs.sock") }
 
+// nfsHandoffFeature is advertised only while serving a local Unix NFS socket.
+const nfsHandoffFeature = "stop.handoff_nfs"
+
+// nfsListenerFD is the first descriptor exec.Cmd.ExtraFiles passes to serve.
+const nfsListenerFD = 3
+
+func nfsHandoffSocket(state string) string { return filepath.Join(state, "nfs.fd") }
+
+// adoptNFSListener holds the old binding until the successor can replace it.
+func adoptNFSListener(state string, f *os.File) (*localNFSListener, error) {
+	defer f.Close()
+	l, err := net.FileListener(f)
+	if err != nil {
+		return nil, err
+	}
+	socket, ok := l.(*net.UnixListener)
+	path := nfsSocket(state)
+	addr := l.Addr()
+	if !ok || addr.Network() != "unix" || (addr.String() != path && addr.String() != nextNFSSocket(state)) {
+		l.Close()
+		return nil, fmt.Errorf("inherited listener is not the NFS socket %s", path)
+	}
+	return ownLocalNFSListener(socket, path), nil
+}
+
 // logPath is where a background daemon's output is appended.
 func logPath(state string) string { return filepath.Join(state, "serve.log") }
 
@@ -122,7 +147,7 @@ func startDaemon(ctx context.Context, state, mount string) (client *admin.Client
 		return nil, false, err
 	}
 	defer lock.Close()
-	client, pid, err := spawnDaemon(ctx, state, mount, nil)
+	client, pid, err := spawnDaemon(ctx, state, mount, nil, nil)
 	return client, pid != 0, err
 }
 
@@ -142,7 +167,16 @@ func lockDaemon(state string) (*os.File, error) {
 
 // spawnDaemon starts under the caller's start lock; overrides let tune activate
 // a measured configuration before it is committed to the user's manifest.
-func spawnDaemon(ctx context.Context, state, mount string, overrides []string) (*admin.Client, int, error) {
+// When non-nil, listener keeps the old NFS socket bound and passes it to serve.
+// spawnDaemon takes ownership of that descriptor, even when startup fails.
+func spawnDaemon(ctx context.Context, state, mount string, overrides []string, listener *os.File) (*admin.Client, int, error) {
+	if listener != nil {
+		defer func() {
+			if listener != nil {
+				listener.Close()
+			}
+		}()
+	}
 	state, err := filepath.Abs(state)
 	if err != nil {
 		return nil, 0, fmt.Errorf("resolving state %s: %w", state, err)
@@ -165,11 +199,21 @@ func spawnDaemon(ctx context.Context, state, mount string, overrides []string) (
 	}
 	args := make([]string, 0, 5+len(overrides))
 	args = append(args, "serve", "-state", state, "-mount", mount)
+	if listener != nil {
+		args = append(args, "--inherit-nfs-listener")
+	}
 	args = append(args, overrides...)
 	cmd := detachedCommand(exe, state, args...)
+	if listener != nil {
+		cmd.ExtraFiles = []*os.File{listener}
+	}
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		return nil, 0, fmt.Errorf("starting ovnfs serve: %w", err)
+	}
+	if listener != nil {
+		listener.Close()
+		listener = nil
 	}
 	pid := cmd.Process.Pid
 	exited := make(chan error, 1)
@@ -361,6 +405,40 @@ func stopDaemon(c *cli, args api.StopArgs) (json.RawMessage, error) {
 	}
 }
 
+// stopForRestart leaves a supported mount in place. For local NFS on macOS it
+// also receives the listener from the old daemon before spawning its successor.
+func stopForRestart(c *cli, handoffNFS bool) (*os.File, error) {
+	if !accepting(c.state) {
+		return nil, nil
+	}
+	client, err := c.client()
+	if err != nil {
+		return nil, err
+	}
+	// Daemons that predate these features reject unknown fields.
+	features := client.Welcome().Features
+	args := api.StopArgs{KeepMount: slices.Contains(features, "stop.keep_mount")}
+	if !handoffNFS || !args.KeepMount || !slices.Contains(features, nfsHandoffFeature) {
+		_, err = stopDaemon(c, args)
+		return nil, err
+	}
+	l, err := admin.Listen(nfsHandoffSocket(c.state))
+	if err != nil {
+		return nil, fmt.Errorf("preparing NFS listener handoff: %w", err)
+	}
+	defer l.Close()
+	defer context.AfterFunc(c.ctx, func() { l.Close() })()
+	args.HandoffNFS = true
+	if _, err := stopDaemon(c, args); err != nil {
+		return nil, err
+	}
+	f, err := receiveNFSListener(l.(*net.UnixListener))
+	if err != nil {
+		return nil, fmt.Errorf("receiving NFS listener: %w", err)
+	}
+	return f, nil
+}
+
 // stopCmd asks the daemon to exit and waits until it has exited.
 type stopCmd struct{}
 
@@ -403,18 +481,11 @@ func (cmd *restartCmd) Run(c *cli) error {
 		return err
 	}
 	defer lock.Close()
-	if accepting(c.state) {
-		client, err := c.client()
-		if err != nil {
-			return err
-		}
-		// Daemons that predate the feature reject unknown fields.
-		keep := slices.Contains(client.Welcome().Features, "stop.keep_mount")
-		if _, err := stopDaemon(c, api.StopArgs{KeepMount: keep}); err != nil {
-			return err
-		}
+	listener, err := stopForRestart(c, true)
+	if err != nil {
+		return err
 	}
-	client, pid, err := spawnDaemon(c.ctx, c.state, c.mount, nil)
+	client, pid, err := spawnDaemon(c.ctx, c.state, c.mount, nil, listener)
 	if err != nil {
 		return err
 	}

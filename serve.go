@@ -143,7 +143,8 @@ type serveCmd struct {
 	StalePurge seconds       `name:"stale-purge" help:"Remove a checkout this long after an apply or land left its folder holding all it has, unless its source files or git HEAD change first; build output does not count. 12h, 7d; 0 never removes one." default:"${stale_purge_default}"`
 	// Guard starts a guardian (startGuardian) for a macOS NFS mount; tune's
 	// trial daemons, whose mounts tune removes itself, run without one.
-	Guard bool `hidden:"" default:"true" negatable:"" help:"Restart the daemon if it exits leaving its macOS NFS mount."`
+	Guard              bool `hidden:"" default:"true" negatable:"" help:"Restart the daemon if it exits leaving its macOS NFS mount."`
+	InheritNFSListener bool `hidden:"" help:"Use the Unix NFS listener passed by restart."`
 }
 
 // eventHub fans persisted events out to connected admin subscribers.
@@ -222,6 +223,19 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	}
 	if err = os.MkdirAll(state, 0700); err != nil {
 		return fmt.Errorf("state directory: %w", err)
+	}
+	var inherited *localNFSListener
+	if cmd.InheritNFSListener {
+		l, err := adoptNFSListener(state, os.NewFile(nfsListenerFD, "NFS listener"))
+		if err != nil {
+			return fmt.Errorf("adopting NFS listener: %w", err)
+		}
+		if proto == "nfs" {
+			inherited = l
+			defer inherited.Close()
+		} else {
+			l.Close()
+		}
 	}
 	// Claim the admin socket before the state loads, which takes minutes on
 	// a large state after a reboot: a client then finds this daemon and
@@ -339,11 +353,11 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 		}
 	} else {
 		var l *fileListener
-		if port, l, err = listenAndMount(reg, e, proto, cmd.Listen, state, mount, settings, served, smbServer.Store); err != nil {
+		if port, l, err = listenAndMount(reg, e, proto, cmd.Listen, state, mount, settings, inherited, served, smbServer.Store); err != nil {
 			return err
 		}
 		files.Store(l)
-		defer l.Close() // removes the NFS socket, once: a keep-mount cut already has
+		defer l.Close()
 	}
 	log.Printf("mounted at %s", mount)
 	if cmd.Guard && proto == "nfs" && runtime.GOOS == "darwin" {
@@ -360,11 +374,21 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	defer linkListener.Close()
 	go lk.listen(linkListener)
 	stops := make(chan stopRequest)
-	welcome := admin.Welcome{Version: protocolVersion, Ops: api.Ops, Features: api.Features, Proto: proto, Port: port, Mount: mount, State: state}
+	features := api.Features
+	var nfsListener *localNFSListener
+	if l := files.Load(); l != nil {
+		if nfsListener, _ = l.Listener.(*localNFSListener); nfsListener != nil {
+			features = append(features[:len(features):len(features)], nfsHandoffFeature)
+		}
+	}
+	welcome := admin.Welcome{Version: protocolVersion, Ops: api.Ops, Features: features, Proto: proto, Port: port, Mount: mount, State: state}
 	handler := &opsHandler{reg: reg, shares: checkoutShares, links: lk, stats: rec, welcome: welcome, started: time.Now(), stop: func(ctx context.Context, a api.StopArgs) error {
+		if a.HandoffNFS && (!a.KeepMount || nfsListener == nil) {
+			return errors.New("NFS listener handoff requires keeping a Unix NFS mount")
+		}
 		done := make(chan error, 1)
 		select {
-		case stops <- stopRequest{keepMount: a.KeepMount, ctx: ctx, done: done}:
+		case stops <- stopRequest{args: a, ctx: ctx, done: done}:
 			return <-done
 		case <-ctx.Done():
 			return ctx.Err()
@@ -412,7 +436,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 			return nil
 		}
 		var flushRelease func()
-		if !force || req.keepMount {
+		if !force || req.args.KeepMount {
 			ctx := req.ctx
 			if ctx == nil {
 				ctx = context.Background()
@@ -428,10 +452,17 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 				continue
 			}
 		}
-		if l := files.Load(); req.keepMount && l != nil {
+		if l := files.Load(); req.args.KeepMount && l != nil {
+			if req.args.HandoffNFS {
+				if err := handoffNFSListener(req.ctx, state, nfsListener); err != nil {
+					flushRelease()
+					req.done <- fmt.Errorf("handing over NFS listener: %w", err)
+					continue
+				}
+			}
 			// Cut before the export closes, which would answer the kernel
-			// client "not found": it retries the cut connections instead, until
-			// the next daemon serves this port.
+			// client "not found". With handoff the endpoint stays bound while
+			// the next daemon opens the state and prepares its own listener.
 			releaseCaches = flushRelease
 			l.cut()
 			log.Printf("left %s mounted for the next daemon", mount)
@@ -462,9 +493,9 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 // stopRequest is a stop op awaiting serve's answer on done: nil once the
 // daemon exits, the unmount error while it keeps running.
 type stopRequest struct {
-	keepMount bool
-	ctx       context.Context
-	done      chan<- error
+	args api.StopArgs
+	ctx  context.Context
+	done chan<- error
 }
 
 // fileListener tracks the connections a system NFS or SMB client makes, so a
@@ -600,7 +631,7 @@ func mountInProcess(proto string, e *export.Export, mount string, opts ovnfuse.O
 // authenticates with the state directory's account where the OS has one
 // (smbAccount), otherwise as guest. It returns the TCP port, 0 on the socket,
 // and the listener whose connections the system client holds.
-func listenAndMount(reg *checkout.Registry, e *export.Export, proto, address, state, mount string, settings mountSettings, served chan<- error, smbStarted func(*smb.Server)) (int, *fileListener, error) {
+func listenAndMount(reg *checkout.Registry, e *export.Export, proto, address, state, mount string, settings mountSettings, inherited *localNFSListener, served chan<- error, smbStarted func(*smb.Server)) (int, *fileListener, error) {
 	savedProto, savedPort := reg.Listen()
 	remount := mounted(mount)
 	if remount {
@@ -620,11 +651,14 @@ func listenAndMount(reg *checkout.Registry, e *export.Export, proto, address, st
 		savedPort, socket = 0, false
 	}
 	if proto == "nfs" && runtime.GOOS == "darwin" && (remount && socket || !remount && address == "") {
-		files, err := mountLocal(reg, e, state, mount, settings, served)
+		files, err := mountLocal(reg, e, state, mount, settings, inherited, served)
 		if err == nil || remount || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return 0, files, err
 		}
 		log.Printf("NFS over %s failed, using TCP: %v", nfsSocket(state), err)
+	}
+	if inherited != nil {
+		inherited.Close()
 	}
 	address = cmp.Or(address, net.JoinHostPort("127.0.0.1", strconv.Itoa(smbClientPort())))
 	pinned := 0
@@ -683,22 +717,75 @@ func listenAndMount(reg *checkout.Registry, e *export.Export, proto, address, st
 	return port, files, nil
 }
 
-// mountLocal serves NFS on the state directory's Unix socket and mounts it at
-// mount; mount_nfs dials such a socket only on macOS. A failed mount stops
-// the server again, leaving the caller free to fall back to TCP.
-func mountLocal(reg *checkout.Registry, e *export.Export, state, mount string, settings mountSettings, served chan<- error) (*fileListener, error) {
-	l, err := admin.Listen(nfsSocket(state))
+func nextNFSSocket(state string) string { return filepath.Join(state, "nfs.new") }
+
+// localNFSListener owns the published path, which can differ from the path
+// passed to bind after an atomic replacement.
+type localNFSListener struct {
+	*net.UnixListener
+	addr   net.UnixAddr
+	unlink sync.Once
+}
+
+func ownLocalNFSListener(l *net.UnixListener, path string) *localNFSListener {
+	l.SetUnlinkOnClose(false)
+	return &localNFSListener{UnixListener: l, addr: net.UnixAddr{Net: "unix", Name: path}}
+}
+
+func (l *localNFSListener) Addr() net.Addr { return &l.addr }
+
+func (l *localNFSListener) Close() error {
+	l.unlink.Do(func() {
+		if info, err := os.Lstat(l.addr.Name); err == nil && info.Mode()&os.ModeSocket != 0 {
+			os.Remove(l.addr.Name)
+		}
+	})
+	return l.UnixListener.Close()
+}
+
+// leaveBound transfers ownership of the path without unlinking it on Close.
+func (l *localNFSListener) leaveBound() { l.unlink.Do(func() {}) }
+
+func listenLocalNFS(state string, inherited *localNFSListener) (*localNFSListener, error) {
+	path := nfsSocket(state)
+	bindPath := path
+	if inherited != nil {
+		bindPath = nextNFSSocket(state)
+	}
+	l, err := admin.Listen(bindPath)
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
+	if inherited != nil {
+		// A retained listener can accept Unix connections, but serving NFS
+		// on it can stall macOS kernel reconnects. Publish a fresh listener
+		// before closing the old one so every new dial still has an endpoint.
+		if err := os.Rename(bindPath, path); err != nil {
+			l.Close()
+			return nil, fmt.Errorf("replacing NFS socket: %w", err)
+		}
+		inherited.leaveBound()
+		inherited.Close()
+	}
+	return ownLocalNFSListener(l.(*net.UnixListener), path), nil
+}
+
+// mountLocal serves NFS on the state directory's Unix socket and mounts it at
+// mount; mount_nfs dials such a socket only on macOS. A failed mount stops
+// the server again, leaving the caller free to fall back to TCP.
+func mountLocal(reg *checkout.Registry, e *export.Export, state, mount string, settings mountSettings, inherited *localNFSListener, served chan<- error) (*fileListener, error) {
+	l, err := listenLocalNFS(state, inherited)
+	if err != nil {
+		return nil, err
+	}
 	files := &fileListener{Listener: l, conns: map[*fileConn]struct{}{}}
-	if err = reg.SetListen("nfs", 0); err != nil {
+	if err := reg.SetListen("nfs", 0); err != nil {
 		l.Close()
 		return nil, fmt.Errorf("persist listen: %w", err)
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- serveNFS(files, e, reg.Stats(), settings) }()
-	if err = attach("nfs", l.Addr(), mount, "", "", settings); err != nil {
+	if err := attach("nfs", l.Addr(), mount, "", "", settings); err != nil {
 		files.cut()
 		<-stopped
 		return nil, err
