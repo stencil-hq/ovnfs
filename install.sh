@@ -16,9 +16,10 @@
 set -e
 
 # The oldest release a latest install accepts, so a build service replaying an
-# older signed release cannot hand it out; `go run ./internal/release/floor`
-# sets it to the previous release before each release is tagged.
-MIN_VERSION="0.13.1"
+# older signed release cannot hand it out. Before each release is tagged,
+# `go run ./internal/release/floor <tag>` sets it to the newest release of an
+# earlier minor version.
+MIN_VERSION="0.12.0"
 
 INSTALL_DIR="${OVNFS_INSTALL_DIR:-$HOME/.local/bin}"
 BUILD_URL="${OVNFS_BUILD_URL:-https://build.stencil.so}"

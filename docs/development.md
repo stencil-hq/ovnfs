@@ -140,12 +140,15 @@ manifest and its `.sig` beside the binaries and refuses to publish a build
 without a valid signature.
 
 The installers refuse a latest install older than their version floor
-(`MIN_VERSION`, `$MinVersion`), which names the release before the newest one,
-and the release job refuses a tag whose previous release is not the floor. So
-before tagging, set the floor to the newest release tag and commit it:
+(`MIN_VERSION`, `$MinVersion`), which trails the release being cut by at least
+a minor version: it is the newest release whose major.minor is below the new
+tag's (cutting v0.13.2 takes the newest v0.12.x, cutting v1.0.0 the newest
+v0.x.y), and stays as it is when there is none. The release job refuses a tag
+whose floor does not follow that rule, so before tagging, set the floor for the
+tag and commit it:
 
 ```sh
-go run ./internal/release/floor && git commit -am "build: raised the installers' floor" && git push
+go run ./internal/release/floor v0.2.0 && git commit -am "build: raised the installers' floor" && git push
 git tag v0.2.0 && git push origin v0.2.0
 ```
 

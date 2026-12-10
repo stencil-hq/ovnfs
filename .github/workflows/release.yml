@@ -33,7 +33,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       # The installers refuse latest installs older than their floor, which
-      # must name the release before this one (internal/release/floor).
+      # must name the newest release of a minor version before this one's
+      # (internal/release/floor).
       - name: check the installers' version floor
         run: go run ./internal/release/floor -check "$GITHUB_REF_NAME"
       # goreleaser is built from the Go module proxy rather than downloaded from

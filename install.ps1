@@ -25,9 +25,10 @@ if ($PSVersionTable.PSVersion -lt [version]"5.1") {
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # The oldest release a latest install accepts, so a build service replaying an
-# older signed release cannot hand it out; `go run ./internal/release/floor`
-# sets it to the previous release before each release is tagged.
-$MinVersion = "0.13.1"
+# older signed release cannot hand it out. Before each release is tagged,
+# `go run ./internal/release/floor <tag>` sets it to the newest release of an
+# earlier minor version.
+$MinVersion = "0.12.0"
 
 $InstallDir = if ($env:OVNFS_INSTALL_DIR) { $env:OVNFS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\ovnfs" }
 $BuildUrl = if ($env:OVNFS_BUILD_URL) { $env:OVNFS_BUILD_URL.TrimEnd("/") } else { "https://build.stencil.so" }
