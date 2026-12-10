@@ -369,7 +369,9 @@ func coded(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return &Error{Code: "unavailable", Message: err.Error()}
 	}
-	if errors.Is(err, os.ErrNotExist) {
+	// A base blob gone from the folder's git objects is no missing checkout or
+	// snapshot, which not_found stands for, though its cause matches ErrNotExist.
+	if _, gone := errors.AsType[*base.UnavailableError](err); !gone && errors.Is(err, os.ErrNotExist) {
 		return &Error{Code: "not_found", Message: err.Error()}
 	}
 	return &Error{Code: "io", Message: err.Error()}
