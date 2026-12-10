@@ -88,6 +88,13 @@ func ParseLine(line, origin string) (Rule, error) {
 	if text == "" {
 		return Rule{}, fmt.Errorf("%s: missing predicate after %q", origin, word)
 	}
+	// String renders a rule as one "class text" line. A predicate starting
+	// with '#' (only reachable through a line break or a non-space/tab
+	// separator, which stripComment and the class split do not consume) would
+	// become a comment when read back, so the rule could not round-trip.
+	if text[0] == '#' {
+		return Rule{}, fmt.Errorf("%s: predicate %q would be read as a comment", origin, text)
+	}
 	expr, err := parseExpr(text)
 	if err != nil {
 		return Rule{}, fmt.Errorf("%s: %w", origin, err)
