@@ -7,7 +7,8 @@
 # the SHA-256 of the release's build manifest, whose signature by Stencil Labs'
 # release key it checks, installs it as $env:OVNFS_INSTALL_DIR\ovnfs.exe
 # (default %LOCALAPPDATA%\Programs\ovnfs\ovnfs.exe) and adds that folder to
-# the user PATH. `ovnfs update` later replaces it with the latest release.
+# the user PATH. The latest install refuses a release older than $MinVersion.
+# `ovnfs update` later replaces it with the latest release.
 
 param(
     [string]$Version
@@ -22,6 +23,11 @@ if ($PSVersionTable.PSVersion -lt [version]"5.1") {
 }
 # The build service requires TLS 1.2, which Windows PowerShell 5.1 does not always offer by default.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+# The oldest release a latest install accepts, so a build service replaying an
+# older signed release cannot hand it out; `go run ./internal/release/floor`
+# sets it to the previous release before each release is tagged.
+$MinVersion = "0.13.1"
 
 $InstallDir = if ($env:OVNFS_INSTALL_DIR) { $env:OVNFS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\ovnfs" }
 $BuildUrl = if ($env:OVNFS_BUILD_URL) { $env:OVNFS_BUILD_URL.TrimEnd("/") } else { "https://build.stencil.so" }
@@ -48,6 +54,9 @@ $StencilReleaseKeyExponent = "AQAB"
 # The sha256 the signed manifest of ovnfs $Version lists for $FileName on
 # $Target, after checking the manifest's signature against the pinned key.
 # A non-empty $Channel must match the manifest's. Throws on any mismatch.
+# The manifest is lines of a key and space-separated values: product, version,
+# channel and source exactly once each, then `file <sha256> <size> <target>
+# <name>` for every file; lines with other keys are later additions, ignored.
 function Get-SignedSha256 {
     param([string]$Version, [string]$FileName, [string]$Target, [string]$Channel)
     $Base = "$BuildUrl/web/ovnfs/$Version"
@@ -56,8 +65,8 @@ function Get-SignedSha256 {
     try {
         $ManifestPath = Join-Path $Dir "manifest"
         $SignaturePath = Join-Path $Dir "signature"
-        Invoke-WebRequest -UseBasicParsing -Uri "$Base/ovnfs-build-manifest.json" -OutFile $ManifestPath -TimeoutSec 60
-        Invoke-WebRequest -UseBasicParsing -Uri "$Base/ovnfs-build-manifest.json.sig" -OutFile $SignaturePath -TimeoutSec 60
+        Invoke-WebRequest -UseBasicParsing -Uri "$Base/ovnfs-build-manifest.txt" -OutFile $ManifestPath -TimeoutSec 60
+        Invoke-WebRequest -UseBasicParsing -Uri "$Base/ovnfs-build-manifest.txt.sig" -OutFile $SignaturePath -TimeoutSec 60
         if ((Get-Item -LiteralPath $ManifestPath).Length -gt 65536 -or (Get-Item -LiteralPath $SignaturePath).Length -gt 1024) {
             throw "The signed manifest of ovnfs $Version or its signature is too large"
         }
@@ -87,16 +96,60 @@ function Get-SignedSha256 {
     }
     if (-not $Valid) { throw "The signed manifest of ovnfs $Version does not verify with the release key" }
 
-    $Parsed = [System.Text.Encoding]::UTF8.GetString($Manifest) | ConvertFrom-Json
-    if ($Parsed.v -ne 1 -or $Parsed.product -cne "ovnfs" -or $Parsed.version -cne $Version) {
+    foreach ($Byte in $Manifest) {
+        if (($Byte -lt 0x20 -or $Byte -gt 0x7e) -and $Byte -ne 0x0a) {
+            throw "The signed manifest of ovnfs $Version is not printable ASCII lines"
+        }
+    }
+    $Text = [System.Text.Encoding]::ASCII.GetString($Manifest)
+    if (-not $Text.EndsWith("`n")) {
+        throw "The signed manifest of ovnfs $Version does not end with a line feed"
+    }
+    $Singles = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+    $Names = New-Object 'System.Collections.Generic.HashSet[string]'
+    $Sha256 = ""
+    foreach ($Line in ($Text.Substring(0, $Text.Length - 1) -split "`n")) {
+        $Fields = $Line -split " "
+        # An empty field is an empty line or a leading, trailing or doubled space.
+        if (@($Fields | Where-Object { $_ -eq "" }).Count -gt 0) {
+            throw "The signed manifest of ovnfs $Version has a malformed line: $Line"
+        }
+        $Key = $Fields[0]
+        if ($Key -ceq "product" -or $Key -ceq "version" -or $Key -ceq "channel" -or $Key -ceq "source") {
+            if ($Fields.Count -ne 2 -or $Singles.ContainsKey($Key)) {
+                throw "The signed manifest of ovnfs $Version has a malformed or repeated $Key line"
+            }
+            $Singles[$Key] = $Fields[1]
+        } elseif ($Key -ceq "file") {
+            if ($Fields.Count -ne 5 -or $Fields[1] -cnotmatch '^[0-9a-f]{64}$' -or $Fields[2] -cnotmatch '^[1-9][0-9]*$' -or
+                $Fields[3] -cnotmatch '^[a-z0-9]+(-[a-z0-9_]+)+$' -or $Fields[4] -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+                throw "The signed manifest of ovnfs $Version has a malformed line: $Line"
+            }
+            if (-not $Names.Add($Fields[4])) {
+                throw "The signed manifest of ovnfs $Version lists $($Fields[4]) twice"
+            }
+            if ($Fields[4] -ceq $FileName -and $Fields[3] -ceq $Target) {
+                $Sha256 = $Fields[1]
+            }
+        }
+        # Lines with any other key are later additions to the format.
+    }
+    if ($Singles.Count -ne 4) {
+        throw "The signed manifest of ovnfs $Version lacks a product, version, channel or source line"
+    }
+    if ($Singles["product"] -cne "ovnfs" -or $Singles["version"] -cne $Version) {
         throw "The signed manifest is not for ovnfs $Version"
     }
-    if ($Channel -and $Parsed.channel -cne $Channel) {
-        throw "The signed manifest of ovnfs $Version is for the $($Parsed.channel) channel, not $Channel"
+    if ($Singles["channel"] -cne "stable" -and $Singles["channel"] -cne "canary") {
+        throw "The signed manifest of ovnfs $Version has no valid channel"
     }
-    $Entry = @($Parsed.files | Where-Object { $_.name -ceq $FileName -and $_.target -ceq $Target }) | Select-Object -First 1
-    $Sha256 = "$($Entry.sha256)"
-    if (-not $Entry -or $Sha256 -cnotmatch '^[0-9a-f]{64}$') {
+    if ($Channel -and $Singles["channel"] -cne $Channel) {
+        throw "The signed manifest of ovnfs $Version is for the $($Singles["channel"]) channel, not $Channel"
+    }
+    if ($Singles["source"] -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$') {
+        throw "The signed manifest of ovnfs $Version has no valid source"
+    }
+    if (-not $Sha256) {
         throw "The signed manifest of ovnfs $Version lists no $FileName for $Target"
     }
     return $Sha256
@@ -136,6 +189,9 @@ try {
     throw "ovnfs v$Version has no valid release signature for $BinaryName ($Target); refusing to install it: $_"
 }
 Write-Host "ovnfs v${Version}: release signature verified"
+if (-not $RequestedVersion -and [version]$Version -lt [version]$MinVersion) {
+    throw "The build service offered ovnfs v$Version as the latest release, older than v$MinVersion; refusing to install it (-Version installs an older release on purpose)"
+}
 
 $Exe = Join-Path $InstallDir "ovnfs.exe"
 $Old = "$Exe.old"

@@ -8,6 +8,7 @@ package release
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -20,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/stencil-hq/ovnfs/internal/release/signed"
@@ -42,6 +44,20 @@ var tagPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 
 // IsTag reports whether version names a release (vX.Y.Z).
 func IsTag(version string) bool { return tagPattern.MatchString(version) }
+
+// Compare orders release tags a and b (vX.Y.Z, see [IsTag]) by version: -1 when
+// a is older, 0 when equal, +1 when newer.
+func Compare(a, b string) int {
+	pa, pb := strings.Split(a[1:], "."), strings.Split(b[1:], ".")
+	for i := range pa {
+		x, _ := strconv.Atoi(pa[i])
+		y, _ := strconv.Atoi(pb[i])
+		if c := cmp.Compare(x, y); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
 
 // Platform is a GOOS/GOARCH pair.
 type Platform struct{ OS, Arch string }

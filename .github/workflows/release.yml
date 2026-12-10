@@ -19,6 +19,8 @@ jobs:
       # Lets the upload mint the GitHub OIDC token (audience build.stencil.so)
       # the build service authenticates this repository's tag runs with.
       id-token: write
+      # Lets attest-build-provenance record the signed manifest's provenance.
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,6 +32,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      # The installers refuse latest installs older than their floor, which
+      # must name the release before this one (internal/release/floor).
+      - name: check the installers' version floor
+        run: go run ./internal/release/floor -check "$GITHUB_REF_NAME"
       # goreleaser is built from the Go module proxy rather than downloaded from
       # GitHub releases, whose 504s once held a release back; keep the version
       # in step with ci.yml (dependabot does not see it).
@@ -54,8 +60,13 @@ jobs:
         run: |
           gcloud kms asymmetric-sign --project stencil-base --location us --keyring codesign \
             --key stencil-labs-authenticode --version 1 --digest-algorithm sha256 \
-            --input-file dist/build-manifest-message.bin --signature-file dist/ovnfs-build-manifest.json.sig
+            --input-file dist/build-manifest-message.bin --signature-file dist/ovnfs-build-manifest.txt.sig
           openssl dgst -sha256 -verify internal/release/signed/stencil-release.pem \
-            -signature dist/ovnfs-build-manifest.json.sig dist/build-manifest-message.bin
+            -signature dist/ovnfs-build-manifest.txt.sig dist/build-manifest-message.bin
+      # An audit trail tying the manifest to this workflow run; a failure stops
+      # the release before it is published.
+      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: dist/ovnfs-build-manifest.txt
       - name: publish to build.stencil.so
         run: go run ./internal/release/upload "$GITHUB_REF_NAME"

@@ -10,9 +10,15 @@
 # default https://build.stencil.so), checks it against the SHA-256 of the
 # release's build manifest, whose signature by Stencil Labs' release key it
 # checks with openssl, and installs it as $OVNFS_INSTALL_DIR/ovnfs (default
-# ~/.local/bin/ovnfs).
+# ~/.local/bin/ovnfs). The latest install refuses a release older than
+# MIN_VERSION.
 # `ovnfs update` later replaces it with the latest release.
 set -e
+
+# The oldest release a latest install accepts, so a build service replaying an
+# older signed release cannot hand it out; `go run ./internal/release/floor`
+# sets it to the previous release before each release is tagged.
+MIN_VERSION="0.13.1"
 
 INSTALL_DIR="${OVNFS_INSTALL_DIR:-$HOME/.local/bin}"
 BUILD_URL="${OVNFS_BUILD_URL:-https://build.stencil.so}"
@@ -103,28 +109,57 @@ c6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=
 # with channel $4 required when non-empty. Downloads the manifest and its
 # signature into directory $5 and checks the signature with openssl against
 # STENCIL_RELEASE_KEY; prints nothing (and fails) when anything does not match.
+# The manifest is lines of a key and space-separated values: product, version,
+# channel and source exactly once each, then `file <sha256> <size> <target>
+# <name>` for every file; lines with other keys are later additions, ignored.
 signed_sha256() {
     base="$BUILD_URL/web/ovnfs/$1"
-    curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 65536 "$base/ovnfs-build-manifest.json" -o "$5/manifest" || return 1
-    curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 1024 "$base/ovnfs-build-manifest.json.sig" -o "$5/signature" || return 1
+    curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 65536 "$base/ovnfs-build-manifest.txt" -o "$5/manifest" || return 1
+    curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 1024 "$base/ovnfs-build-manifest.txt.sig" -o "$5/signature" || return 1
     printf '%s\n' "$STENCIL_RELEASE_KEY" > "$5/key.pem"
     { printf 'stencil.build-manifest.v1\n'; cat "$5/manifest"; } > "$5/message"
     openssl dgst -sha256 -verify "$5/key.pem" -signature "$5/signature" "$5/message" >/dev/null 2>&1 || return 1
-    manifest=$(cat "$5/manifest")
-    # CI writes the manifest as compact JSON in a fixed key order, and the
-    # signature pins those exact bytes, so literal matching is exact.
-    case "$manifest" in
-        "{\"v\":1,\"product\":\"ovnfs\",\"version\":\"$1\",\"channel\":\"$4"*) ;;
-        *) return 1 ;;
-    esac
-    # The trailing newline lets read see the last entry.
-    printf '%s\n' "$manifest" | tr '{' '\n' | while IFS= read -r entry; do
-        case "$entry" in
-            "\"name\":\"$2\",\"target\":\"$3\",\"size\":"*)
-                printf '%s\n' "$entry" | sed -n 's/.*"sha256":"\([0-9a-f]\{64\}\)".*/\1/p'
+    m_product="" m_version="" m_channel="" m_source="" m_sha256="" names=" " singles=""
+    # `|| [ -n "$key" ]` reads a last line without its line feed too.
+    while IFS=' ' read -r key a b c d || [ -n "$key" ]; do
+        case "$key" in
+            product|version|channel|source)
+                # One value each, and each key once.
+                [ -n "$a" ] && [ -z "$b" ] || return 1
+                case "$singles" in *" $key "*) return 1 ;; esac
+                singles="$singles $key "
+                case "$key" in
+                    product) m_product="$a" ;;
+                    version) m_version="$a" ;;
+                    channel) m_channel="$a" ;;
+                    source)  m_source="$a" ;;
+                esac
+                ;;
+            file)
+                printf '%s %s %s %s\n' "$a" "$b" "$c" "$d" |
+                    grep -Eq '^[0-9a-f]{64} [1-9][0-9]* [a-z0-9]+(-[a-z0-9_]+)+ [A-Za-z0-9][A-Za-z0-9._-]*$' || return 1
+                case "$names" in *" $d "*) return 1 ;; esac
+                names="$names$d "
+                if [ "$d" = "$2" ] && [ "$c" = "$3" ]; then m_sha256="$a"; fi
                 ;;
         esac
-    done
+    done < "$5/manifest"
+    [ "$m_product" = "ovnfs" ] && [ "$m_version" = "$1" ] || return 1
+    case "$m_channel" in stable|canary) ;; *) return 1 ;; esac
+    [ -z "$4" ] || [ "$m_channel" = "$4" ] || return 1
+    printf '%s\n' "$m_source" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$' || return 1
+    [ -n "$m_sha256" ] || return 1
+    printf '%s\n' "$m_sha256"
+}
+
+# Whether release version $1 (X.Y.Z) is older than $2.
+version_lt() {
+    old_ifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086 # split on the dots
+    set -- $1 $2
+    IFS=$old_ifs
+    [ "$1" -lt "$4" ] || { [ "$1" -eq "$4" ] && { [ "$2" -lt "$5" ] || { [ "$2" -eq "$5" ] && [ "$3" -lt "$6" ]; }; }; }
 }
 
 # The string value of field "$1" in the one-line JSON on stdin (last
@@ -186,6 +221,10 @@ if ! printf '%s\n' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
     exit 1
 fi
 echo "ovnfs v$VERSION: release signature verified"
+if [ -z "$REQUESTED" ] && version_lt "$VERSION" "$MIN_VERSION"; then
+    echo "The build service offered ovnfs v$VERSION as the latest release, older than v$MIN_VERSION; refusing to install it (--version installs an older release on purpose)"
+    exit 1
+fi
 
 mkdir -p "$INSTALL_DIR"
 # Download beside the destination and rename it into place only once it

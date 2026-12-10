@@ -3,15 +3,21 @@
 // service's own answer.
 //
 // Every published build carries two web files on the build service, served at
-// {origin}/web/<product>/<version>/<product>-build-manifest.json and ….sig:
+// {origin}/web/<product>/<version>/<product>-build-manifest.txt and ….sig:
 //
-//   - the manifest, compact UTF-8 JSON written once by CI and never re-encoded:
-//     {"v":1,"product":"ovnfs","version":"1.2.3","channel":"stable","commit":"<40 hex>",
-//     "files":[{"name":"ovnfs-linux-amd64","target":"linux-x86_64","size":123,"sha256":"<64 hex>"},…]};
+//   - the manifest, ASCII lines written once by CI, each ending in LF, fields
+//     separated by one space:
+//     product ovnfs
+//     version 1.2.3
+//     channel stable
+//     source stencil-hq/ovnfs@<40 hex commit>
+//     file <sha256 hex> <size> <target> <name>   (one per file of the build)
 //   - its signature: RSA PKCS #1 v1.5 over SHA-256 of [Context] followed by the
 //     manifest bytes, made with Stencil Labs' Cloud KMS signing key.
 //
-// The format is shared with every product the build service publishes (omp's
+// Readers need product, version, channel and source exactly once and at least
+// one file, in any order, and ignore lines with an unknown key. The format is
+// shared with every product the build service publishes (omp's
 // packages/coding-agent/src/cli/build-manifest.ts is the reference).
 package signed
 
@@ -22,16 +28,18 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	_ "embed"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"regexp"
-	"unicode/utf8"
+	"slices"
+	"strconv"
+	"strings"
 )
 
 // Context prefixes every signed message, so a manifest signature can never
-// stand for another kind of signature made with the same key.
+// stand for another kind of signature made with the same key. It carries the
+// format version.
 const Context = "stencil.build-manifest.v1\n"
 
 // MaxManifest bounds an accepted manifest: a build lists a handful of files.
@@ -90,26 +98,24 @@ func ParseKeys(data []byte) ([]*rsa.PublicKey, error) {
 
 // File is one file of a signed build.
 type File struct {
-	Name   string `json:"name"`
-	Target string `json:"target"` // build service target: <platform>-<arch>, e.g. linux-x86_64
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"` // lowercase hex
+	SHA256 string // lowercase hex
+	Size   int64
+	Target string // build service target: <platform>-<arch>, e.g. linux-x86_64
+	Name   string
 }
 
-// Manifest is a signed build's description; the field order is the byte
-// format's key order.
+// Manifest is a signed build's description.
 type Manifest struct {
-	V       int    `json:"v"`
-	Product string `json:"product"`
-	Version string `json:"version"`
-	Channel string `json:"channel"` // stable or canary
-	Commit  string `json:"commit"`  // the release's commit, 40 lowercase hex
-	Files   []File `json:"files"`
+	Product string
+	Version string
+	Channel string // stable or canary
+	Source  string // <owner>/<repo>@<40 lowercase hex commit> the build was made from
+	Files   []File
 }
 
 // Names are the build service file names of product's manifest and signature.
 func Names(product string) (manifest, signature string) {
-	manifest = product + "-build-manifest.json"
+	manifest = product + "-build-manifest.txt"
 	return manifest, manifest + ".sig"
 }
 
@@ -118,16 +124,15 @@ func Message(manifest []byte) []byte {
 	return append([]byte(Context), manifest...)
 }
 
-// Encode writes m as the bytes CI signs: compact JSON in the documented key
-// order, with no HTML escaping.
-func Encode(m Manifest) ([]byte, error) {
+// Encode writes m as the bytes CI signs, its lines in the documented order.
+// It does not validate m; [Verify] does.
+func Encode(m Manifest) []byte {
 	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(m); err != nil {
-		return nil, err
+	fmt.Fprintf(&b, "product %s\nversion %s\nchannel %s\nsource %s\n", m.Product, m.Version, m.Channel, m.Source)
+	for _, f := range m.Files {
+		fmt.Fprintf(&b, "file %s %d %s %s\n", f.SHA256, f.Size, f.Target, f.Name)
 	}
-	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+	return b.Bytes()
 }
 
 var (
@@ -135,8 +140,9 @@ var (
 	productID = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 	fileName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	target    = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9_]+)+$`)
-	commit    = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	source    = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$`)
 	sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	size      = regexp.MustCompile(`^[1-9][0-9]*$`)
 )
 
 // Verify checks signature over manifest against keys, then parses the manifest.
@@ -161,37 +167,71 @@ func Verify(manifest, signature []byte, keys []*rsa.PublicKey) (Manifest, error)
 	if !trusted {
 		return Manifest{}, errors.New("manifest signature does not verify with a trusted release key")
 	}
-	return parse(manifest)
+	return Parse(manifest)
 }
 
-func parse(data []byte) (Manifest, error) {
+// Parse reads manifest bytes; callers must have verified their signature.
+func Parse(data []byte) (Manifest, error) {
+	for _, c := range data {
+		if (c < 0x20 || c > 0x7e) && c != '\n' {
+			return Manifest{}, errors.New("manifest is not printable ASCII lines")
+		}
+	}
+	text, ok := strings.CutSuffix(string(data), "\n")
+	if !ok {
+		return Manifest{}, errors.New("manifest does not end with a line feed")
+	}
 	var m Manifest
-	if !utf8.Valid(data) || json.Unmarshal(data, &m) != nil {
-		return Manifest{}, errors.New("manifest is not UTF-8 JSON in the manifest format")
+	singles := map[string]*string{"product": &m.Product, "version": &m.Version, "channel": &m.Channel, "source": &m.Source}
+	seen := map[string]bool{}
+	names := map[string]bool{}
+	for line := range strings.SplitSeq(text, "\n") {
+		fields := strings.Split(line, " ")
+		// An empty field is an empty line or a leading, trailing or doubled space.
+		if slices.Contains(fields, "") {
+			return Manifest{}, fmt.Errorf("manifest line %q is malformed", line)
+		}
+		key, args := fields[0], fields[1:]
+		if field, ok := singles[key]; ok {
+			if len(args) != 1 {
+				return Manifest{}, fmt.Errorf("manifest line %q is malformed", line)
+			}
+			if seen[key] {
+				return Manifest{}, fmt.Errorf("manifest has two %s lines", key)
+			}
+			seen[key] = true
+			*field = args[0]
+			continue
+		}
+		if key != "file" {
+			continue // a later addition to the format
+		}
+		if len(args) != 4 || !sha256Hex.MatchString(args[0]) || !size.MatchString(args[1]) || !target.MatchString(args[2]) || !fileName.MatchString(args[3]) {
+			return Manifest{}, fmt.Errorf("manifest line %q is malformed", line)
+		}
+		n, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil {
+			return Manifest{}, fmt.Errorf("manifest line %q is malformed", line)
+		}
+		if names[args[3]] {
+			return Manifest{}, fmt.Errorf("manifest lists %s twice", args[3])
+		}
+		names[args[3]] = true
+		m.Files = append(m.Files, File{SHA256: args[0], Size: n, Target: args[2], Name: args[3]})
 	}
 	switch {
-	case m.V != 1:
-		return Manifest{}, errors.New("manifest has an unsupported format version")
+	case len(seen) != len(singles):
+		return Manifest{}, errors.New("manifest lacks a product, version, channel or source line")
 	case !productID.MatchString(m.Product):
 		return Manifest{}, errors.New("manifest has no valid product")
 	case !semver.MatchString(m.Version):
 		return Manifest{}, errors.New("manifest has no valid version")
 	case m.Channel != "stable" && m.Channel != "canary":
 		return Manifest{}, errors.New("manifest has no valid channel")
-	case !commit.MatchString(m.Commit):
-		return Manifest{}, errors.New("manifest has no valid commit")
+	case !source.MatchString(m.Source):
+		return Manifest{}, errors.New("manifest has no valid source")
 	case len(m.Files) == 0:
 		return Manifest{}, errors.New("manifest lists no files")
-	}
-	names := make(map[string]bool, len(m.Files))
-	for _, f := range m.Files {
-		if !fileName.MatchString(f.Name) || !target.MatchString(f.Target) || f.Size <= 0 || !sha256Hex.MatchString(f.SHA256) {
-			return Manifest{}, errors.New("manifest lists an invalid file")
-		}
-		if names[f.Name] {
-			return Manifest{}, errors.New("manifest lists a file twice")
-		}
-		names[f.Name] = true
 	}
 	return m, nil
 }

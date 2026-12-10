@@ -31,7 +31,7 @@ func Key(t testing.TB) *rsa.PrivateKey {
 
 // Manifest is a stable ovnfs manifest of version listing files.
 func Manifest(version string, files ...signed.File) signed.Manifest {
-	return signed.Manifest{V: 1, Product: release.Product, Version: version, Channel: "stable", Commit: strings.Repeat("ab", 20), Files: files}
+	return signed.Manifest{Product: release.Product, Version: version, Channel: "stable", Source: "stencil-hq/ovnfs@" + strings.Repeat("ab", 20), Files: files}
 }
 
 // Entry is the manifest entry of data as the goos/goarch release binary.
@@ -44,16 +44,19 @@ func Entry(goos, goarch string, data []byte) signed.File {
 // Sign encodes m and signs it with key as CI does.
 func Sign(t testing.TB, key *rsa.PrivateKey, m signed.Manifest) (manifest, signature []byte) {
 	t.Helper()
-	manifest, err := signed.Encode(m)
-	if err != nil {
-		t.Fatal(err)
-	}
+	manifest = signed.Encode(m)
+	return manifest, SignBytes(t, key, manifest)
+}
+
+// SignBytes signs manifest bytes with key as CI does, well-formed or not.
+func SignBytes(t testing.TB, key *rsa.PrivateKey, manifest []byte) []byte {
+	t.Helper()
 	digest := sha256.Sum256(signed.Message(manifest))
-	signature, err = rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
 	if err != nil {
 		t.Fatal(err)
 	}
-	return manifest, signature
+	return signature
 }
 
 // Server is a fake build service. It answers every binary query with build

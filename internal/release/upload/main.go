@@ -8,13 +8,15 @@
 //
 // release.yml runs both after GoReleaser, which lists the binaries it built in
 // dist/artifacts.json; every platform in [release.Targets] must be there.
-// `manifest` writes dist/ovnfs-build-manifest.json, describing exactly those
-// binaries and the commit GITHUB_SHA, and dist/build-manifest-message.bin, the
-// bytes Cloud KMS signs into dist/ovnfs-build-manifest.json.sig between the two
-// runs. The second run refuses to publish unless the manifest still describes
-// the binaries it uploads and the signature verifies with the pinned release
-// key. It authenticates with the run's GitHub OIDC token for audience
-// build.stencil.so (the job needs `permissions: id-token: write`), which the
+// `manifest` writes dist/ovnfs-build-manifest.txt, describing exactly those
+// binaries and their source GITHUB_REPOSITORY@GITHUB_SHA, and
+// dist/build-manifest-message.bin, the bytes Cloud KMS signs into
+// dist/ovnfs-build-manifest.txt.sig between the two runs, and release.yml
+// attests the manifest's provenance. The second run refuses to publish unless
+// the manifest still describes the binaries it uploads and the signature
+// verifies with the pinned release key. It authenticates with the run's GitHub
+// OIDC token for audience build.stencil.so (the job needs
+// `permissions: id-token: write`), which the
 // service accepts from stencil-hq/ovnfs runs of tag v1.2.3. It declares the
 // build (version and every file's target, size and SHA-256; the manifest and
 // signature as web files), PUTs each file to the presigned URL the service
@@ -35,7 +37,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -109,24 +110,23 @@ func writeManifest(version string) error {
 	if err := os.WriteFile(filepath.Join(dist, messageFile), signed.Message(manifest), 0o644); err != nil {
 		return err
 	}
-	fmt.Printf("%s\n", manifest)
+	fmt.Printf("%s", manifest)
 	return nil
 }
 
-var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
-
 // manifestOf encodes the stable manifest of version listing files, built from
-// commit GITHUB_SHA.
+// commit GITHUB_SHA of GITHUB_REPOSITORY.
 func manifestOf(version string, files []file) ([]byte, error) {
-	commit := os.Getenv("GITHUB_SHA")
-	if !commitPattern.MatchString(commit) {
-		return nil, errors.New("GITHUB_SHA is not a commit: run in GitHub Actions")
-	}
-	m := signed.Manifest{V: 1, Product: release.Product, Version: version, Channel: "stable", Commit: commit}
+	source := os.Getenv("GITHUB_REPOSITORY") + "@" + os.Getenv("GITHUB_SHA")
+	m := signed.Manifest{Product: release.Product, Version: version, Channel: "stable", Source: source}
 	for _, f := range files {
-		m.Files = append(m.Files, signed.File{Name: f.Name, Target: f.Platform + "-" + f.Arch, Size: int64(f.Size), SHA256: f.SHA256})
+		m.Files = append(m.Files, signed.File{SHA256: f.SHA256, Size: int64(f.Size), Target: f.Platform + "-" + f.Arch, Name: f.Name})
 	}
-	return signed.Encode(m)
+	manifest := signed.Encode(m)
+	if _, err := signed.Parse(manifest); err != nil {
+		return nil, fmt.Errorf("%w (GITHUB_REPOSITORY and GITHUB_SHA name the source: run in GitHub Actions)", err)
+	}
+	return manifest, nil
 }
 
 // signedManifest returns the manifest and signature files to upload beside

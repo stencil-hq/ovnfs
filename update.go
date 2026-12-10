@@ -46,8 +46,8 @@ func (cmd *updateCmd) Run(c *cli) error {
 // the module's checksum unlike a build in a clone, is rebuilt with go install
 // from the latest module version; a release binary is replaced by the latest
 // release's from rel, once it matches the size and SHA-256 of the release's
-// signed manifest. A build in a clone is refused: pulling and rebuilding there
-// updates it.
+// signed manifest. It never moves to an older release. A build in a clone is
+// refused: pulling and rebuilding there updates it.
 func update(ctx context.Context, rel release.Service, exe string, bi *debug.BuildInfo) (bool, error) {
 	current, viaGo := bi.Main.Version, bi.Main.Sum != ""
 	if !viaGo && !release.IsTag(current) {
@@ -70,6 +70,12 @@ func update(ctx context.Context, rel release.Service, exe string, bi *debug.Buil
 	}
 	if latest == current {
 		fmt.Fprintf(stderr, "%s is the latest\n", paint(stderr, styleGreen, "ovnfs "+current))
+		return false, nil
+	}
+	// Never down: a build service replaying an older signed release must not
+	// roll this binary back, nor does a release withdrawn after it shipped.
+	if release.IsTag(current) && release.IsTag(latest) && release.Compare(latest, current) < 0 {
+		fmt.Fprintf(stderr, "%s is newer than the latest release, %s; keeping it\n", paint(stderr, styleGreen, "ovnfs "+current), latest)
 		return false, nil
 	}
 	fmt.Fprintf(stderr, "%s %s from ovnfs %s to %s\n", paint(stderr, styleYellow, "updating"), exe, current, paint(stderr, styleGreen, latest))

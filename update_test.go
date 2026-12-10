@@ -39,6 +39,22 @@ func TestUpdateVerifiesTheSignedManifest(t *testing.T) {
 	tampered := append(bytes.Clone(binary[:len(binary)-1]), binary[len(binary)-1]^1)
 	bi := &debug.BuildInfo{Main: debug.Module{Path: "github.com/stencil-hq/ovnfs", Version: "v1.2.0"}}
 
+	t.Run("never down", func(t *testing.T) {
+		s := releasetest.NewServer(t, "1.1.0")
+		s.Publish(runtime.GOOS, runtime.GOARCH, binary)
+		manifest, signature := releasetest.Sign(t, key, releasetest.Manifest("1.1.0", entry))
+		s.PublishManifest("1.1.0", manifest, signature)
+		exe := filepath.Join(t.TempDir(), "ovnfs")
+		old := []byte("ovnfs v1.2.0")
+		if err := os.WriteFile(exe, old, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := update(context.Background(), s.Service(&key.PublicKey), exe, bi)
+		if got, _ := os.ReadFile(exe); err != nil || updated || !bytes.Equal(got, old) {
+			t.Fatalf("update to the older v1.1.0 = %v, %v", updated, err)
+		}
+	})
+
 	for _, c := range []struct {
 		name     string
 		served   []byte

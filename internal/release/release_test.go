@@ -91,6 +91,22 @@ func TestFind(t *testing.T) {
 	}
 }
 
+func TestCompare(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want int
+	}{
+		{"v1.9.0", "v1.10.0", -1},
+		{"v2.0.0", "v1.99.99", 1},
+		{"v0.13.1", "v0.13.1", 0},
+		{"v0.13.1", "v0.13.10", -1},
+	} {
+		if got := release.Compare(c.a, c.b); got != c.want {
+			t.Errorf("Compare(%s, %s) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
 // TestStencilTrustsOnlyThePinnedKey: a manifest signed with any other key
 // fails under the default service.
 func TestStencilTrustsOnlyThePinnedKey(t *testing.T) {
