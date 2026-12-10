@@ -19,7 +19,8 @@ jobs:
       # Lets the upload mint the GitHub OIDC token (audience build.stencil.so)
       # the build service authenticates this repository's tag runs with.
       id-token: write
-      # Lets attest-build-provenance record the signed manifest's provenance.
+      # Lets attest-build-provenance record the provenance of every released
+      # file (it signs with the run's OIDC token too).
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,10 +41,10 @@ jobs:
       # goreleaser is built from the Go module proxy rather than downloaded from
       # GitHub releases, whose 504s once held a release back; keep the version
       # in step with ci.yml (dependabot does not see it).
+      # It only builds: the GitHub release is created below, once every file
+      # in it is attested.
       - name: goreleaser
-        run: go run github.com/goreleaser/goreleaser/v2@v2.20.0 release --clean
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: go run github.com/goreleaser/goreleaser/v2@v2.20.0 release --clean --skip=publish
       # The installers, `ovnfs update` and `ovnfs send` download release
       # binaries from build.stencil.so, not from the GitHub release, and
       # trust only the sizes and SHA-256s of the build manifest signed here
@@ -64,10 +65,27 @@ jobs:
             --input-file dist/build-manifest-message.bin --signature-file dist/ovnfs-build-manifest.txt.sig
           openssl dgst -sha256 -verify internal/release/signed/stencil-release.pem \
             -signature dist/ovnfs-build-manifest.txt.sig dist/build-manifest-message.bin
-      # An audit trail tying the manifest to this workflow run; a failure stops
-      # the release before it is published.
+      # An audit trail tying every published file to this workflow run, which
+      # `gh attestation verify <file> --repo stencil-hq/ovnfs` checks: the
+      # binaries as build.stencil.so serves them (dist/publish), the manifest
+      # and its signature, and the GitHub release's archives and checksums. A
+      # failure stops the release before anything is published.
       - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
-          subject-path: dist/ovnfs-build-manifest.txt
+          subject-path: |
+            dist/publish/*
+            dist/ovnfs-build-manifest.txt
+            dist/ovnfs-build-manifest.txt.sig
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*_checksums.txt
+      # What GoReleaser would have published: its archives and checksums, with
+      # its changelog as the notes.
+      - name: GitHub release
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file dist/CHANGELOG.md dist/*.tar.gz dist/*.zip dist/*_checksums.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: publish to build.stencil.so
         run: go run ./internal/release/upload "$GITHUB_REF_NAME"

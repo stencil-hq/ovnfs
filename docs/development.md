@@ -135,9 +135,16 @@ source repository and commit, and each binary's SHA-256, size and target),
 signs it with Stencil Labs' Cloud KMS key through workload identity federation,
 checks the signature with openssl against
 [`stencil-release.pem`](../internal/release/signed/stencil-release.pem) and
-records a GitHub build provenance attestation for it; the upload publishes the
-manifest and its `.sig` beside the binaries and refuses to publish a build
-without a valid signature.
+records GitHub build provenance attestations for it, its signature, every
+binary as the build service serves it and every archive and checksum file of
+the GitHub release, which GoReleaser builds without publishing; only then does
+the job create the GitHub release and the upload publish the manifest and its
+`.sig` beside the binaries, refusing a build without a valid signature. Anyone
+can check that a downloaded file came from this workflow with the GitHub CLI:
+
+```sh
+gh attestation verify ovnfs-linux-amd64 --repo stencil-hq/ovnfs
+```
 
 The installers refuse a latest install older than their version floor
 (`MIN_VERSION`, `$MinVersion`), which trails the release being cut by at least
