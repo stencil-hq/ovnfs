@@ -80,11 +80,16 @@ jobs:
             dist/*.zip
             dist/*_checksums.txt
       # What GoReleaser would have published: its archives and checksums, with
-      # its changelog as the notes.
+      # its changelog as the notes. A re-run (say after build.stencil.so failed)
+      # finds the release and replaces its files.
       - name: GitHub release
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes-file dist/CHANGELOG.md dist/*.tar.gz dist/*.zip dist/*_checksums.txt
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber dist/*.tar.gz dist/*.zip dist/*_checksums.txt
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes-file dist/CHANGELOG.md dist/*.tar.gz dist/*.zip dist/*_checksums.txt
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: publish to build.stencil.so

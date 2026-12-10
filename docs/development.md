@@ -148,16 +148,18 @@ gh attestation verify ovnfs-linux-amd64 --repo stencil-hq/ovnfs
 
 The installers refuse a latest install older than their version floor
 (`MIN_VERSION`, `$MinVersion`), which trails the release being cut by at least
-a minor version: it is the newest release whose major.minor is below the new
-tag's (cutting v0.13.2 takes the newest v0.12.x, cutting v1.0.0 the newest
-v0.x.y). The floor is never lowered: the first release with a signed manifest
-sets it to itself by hand, since no older release can pass the installers'
-signature check, and from then on the rule only raises it. The release job
-refuses a tag whose floor is below the rule's, so before tagging, raise the
-floor for the tag and commit it:
+a minor version: it is the newest published release whose major.minor is below
+the new tag's (cutting v0.13.2 takes the newest v0.12.x, cutting v1.0.0 the
+newest v0.x.y), published meaning `build.stencil.so` (or `OVNFS_BUILD_URL`)
+serves its manifest signed with the pinned key. The floor is never lowered: the
+first release with a signed manifest sets it to itself by hand, since no older
+release can pass the installers' signature check, and from then on the rule
+only raises it. The release job refuses a tag whose floor is below the rule's,
+or above every release tag (a typo), so before tagging, raise the floor for the
+tag and commit it:
 
 ```sh
-go run ./internal/release/floor v0.2.0 && git commit -am "build: raised the installers' floor" && git push
+go run ./internal/release/floor v0.2.0 && { git diff --quiet || git commit -am "build: raised the installers' floor"; } && git push
 git tag v0.2.0 && git push origin v0.2.0
 ```
 

@@ -106,6 +106,18 @@ DpC9u9oPwOa+sAeydeYpBuFPC9PL53xMtmrsfYCTo0OgJJaDdNxM1tLPf4BPxGoQ
 c6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=
 -----END PUBLIC KEY-----'
 
+# Downloads URL $1 into file $3, failing unless it succeeds with at most $2
+# bytes. head stops reading past the cap, whatever length the server announces
+# (curl's --max-filesize misses chunked bodies on older versions); curl's own
+# failure, a SIGPIPE from head included, is noted beside the file since a
+# pipeline's status is head's.
+fetch_capped() {
+    rm -f "$3.failed"
+    { curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize "$2" "$1" || echo "$?" > "$3.failed"; } |
+        head -c "$(($2 + 1))" > "$3"
+    [ ! -e "$3.failed" ] && [ "$(wc -c < "$3" | tr -d ' ')" -le "$2" ]
+}
+
 # The sha256 the signed manifest of ovnfs $1 lists for file $2 on target $3,
 # with channel $4 required when non-empty. Downloads the manifest and its
 # signature into directory $5 and checks the signature with openssl against
@@ -115,8 +127,8 @@ c6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=
 # <name>` for every file; lines with other keys are later additions, ignored.
 signed_sha256() {
     base="$BUILD_URL/web/ovnfs/$1"
-    curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 65536 "$base/ovnfs-build-manifest.txt" -o "$5/manifest" || return 1
-    curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 1024 "$base/ovnfs-build-manifest.txt.sig" -o "$5/signature" || return 1
+    fetch_capped "$base/ovnfs-build-manifest.txt" 65536 "$5/manifest" || return 1
+    fetch_capped "$base/ovnfs-build-manifest.txt.sig" 1024 "$5/signature" || return 1
     printf '%s\n' "$STENCIL_RELEASE_KEY" > "$5/key.pem"
     { printf 'stencil.build-manifest.v1\n'; cat "$5/manifest"; } > "$5/message"
     openssl dgst -sha256 -verify "$5/key.pem" -signature "$5/signature" "$5/message" >/dev/null 2>&1 || return 1
@@ -138,7 +150,9 @@ signed_sha256() {
                 ;;
             file)
                 printf '%s %s %s %s\n' "$a" "$b" "$c" "$d" |
-                    grep -Eq '^[0-9a-f]{64} [1-9][0-9]* [a-z0-9]+(-[a-z0-9_]+)+ [A-Za-z0-9][A-Za-z0-9._-]*$' || return 1
+                    grep -Eq '^[0-9a-f]{64} [1-9][0-9]{0,15} [a-z0-9]+(-[a-z0-9_]+)+ [A-Za-z0-9][A-Za-z0-9._-]*$' || return 1
+                # 2^53-1, the largest size every reader holds exactly.
+                [ "$b" -le 9007199254740991 ] || return 1
                 case "$names" in *" $d "*) return 1 ;; esac
                 names="$names$d "
                 if [ "$d" = "$2" ] && [ "$c" = "$3" ]; then m_sha256="$a"; fi

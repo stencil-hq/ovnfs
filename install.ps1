@@ -52,6 +52,30 @@ $BinaryName = switch ($Target) {
 $StencilReleaseKeyModulus = "2TicY6aI2WCeyXRkWzQiGpiMU4R7kFR0bF2oj1zlZaG8zlftHHxmlAuJix+AUsalrkBKrJhmsjI3nr1c9aWbvVhDJsiSh7z9u3BEoiGjgqFOp9XwkcCjKeG8MkkoMlWXLEsAk0XqeI3U+7j1CU+0nKabtTHUM1yF/gh2MAOW1p/4Gi1JH+GaB+RR6u0WfxRDxvdNNlgeZ6GW/xGDn/9NeEzFcf6ZH40E4NYrlxDsQrxJvX3Q6pwA47MH1k0cbzOMWp5JK/UC6wDDPtZoCgkSKM3+qMdfOJS5J0CoALTRm4caW5iecqPB/CA+aTY+MM9iRGvcWbWndcUZnMr9Ux+1K94E5/tVkTnCsPUwaYHEpB2tsXjfqLldV4XTeEzI1RXt0xf7cgdmDOyvze49ub6QDpC9u9oPwOa+sAeydeYpBuFPC9PL53xMtmrsfYCTo0OgJJaDdNxM1tLPf4BPxGoQc6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97"
 $StencilReleaseKeyExponent = "AQAB"
 
+# The body at $Uri, read while it streams in and refused once it passes $Limit
+# bytes, whatever length the server announces (or none, when chunked).
+function Get-CappedBytes {
+    param([string]$Uri, [int]$Limit)
+    $Request = [System.Net.WebRequest]::Create($Uri)
+    $Request.Timeout = 60000
+    $Request.ReadWriteTimeout = 60000
+    $Response = $Request.GetResponse()
+    try {
+        $Stream = $Response.GetResponseStream()
+        $Buffer = New-Object System.IO.MemoryStream
+        $Chunk = New-Object byte[] 8192
+        while (($Read = $Stream.Read($Chunk, 0, $Chunk.Length)) -gt 0) {
+            $Buffer.Write($Chunk, 0, $Read)
+            if ($Buffer.Length -gt $Limit) {
+                throw "$Uri is larger than $Limit bytes"
+            }
+        }
+        return , $Buffer.ToArray()
+    } finally {
+        $Response.Close()
+    }
+}
+
 # The sha256 the signed manifest of ovnfs $Version lists for $FileName on
 # $Target, after checking the manifest's signature against the pinned key.
 # A non-empty $Channel must match the manifest's. Throws on any mismatch.
@@ -61,21 +85,8 @@ $StencilReleaseKeyExponent = "AQAB"
 function Get-SignedSha256 {
     param([string]$Version, [string]$FileName, [string]$Target, [string]$Channel)
     $Base = "$BuildUrl/web/ovnfs/$Version"
-    $Dir = Join-Path ([System.IO.Path]::GetTempPath()) "ovnfs-manifest-$([System.Guid]::NewGuid())"
-    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-    try {
-        $ManifestPath = Join-Path $Dir "manifest"
-        $SignaturePath = Join-Path $Dir "signature"
-        Invoke-WebRequest -UseBasicParsing -Uri "$Base/ovnfs-build-manifest.txt" -OutFile $ManifestPath -TimeoutSec 60
-        Invoke-WebRequest -UseBasicParsing -Uri "$Base/ovnfs-build-manifest.txt.sig" -OutFile $SignaturePath -TimeoutSec 60
-        if ((Get-Item -LiteralPath $ManifestPath).Length -gt 65536 -or (Get-Item -LiteralPath $SignaturePath).Length -gt 1024) {
-            throw "The signed manifest of ovnfs $Version or its signature is too large"
-        }
-        $Manifest = [System.IO.File]::ReadAllBytes($ManifestPath)
-        $Signature = [System.IO.File]::ReadAllBytes($SignaturePath)
-    } finally {
-        Remove-Item -Recurse -Force -LiteralPath $Dir -ErrorAction SilentlyContinue
-    }
+    $Manifest = Get-CappedBytes -Uri "$Base/ovnfs-build-manifest.txt" -Limit 65536
+    $Signature = Get-CappedBytes -Uri "$Base/ovnfs-build-manifest.txt.sig" -Limit 1024
 
     $Context = [System.Text.Encoding]::UTF8.GetBytes("stencil.build-manifest.v1`n")
     $Message = New-Object byte[] ($Context.Length + $Manifest.Length)
@@ -122,7 +133,7 @@ function Get-SignedSha256 {
             }
             $Singles[$Key] = $Fields[1]
         } elseif ($Key -ceq "file") {
-            if ($Fields.Count -ne 5 -or $Fields[1] -cnotmatch '^[0-9a-f]{64}$' -or $Fields[2] -cnotmatch '^[1-9][0-9]*$' -or
+            if ($Fields.Count -ne 5 -or $Fields[1] -cnotmatch '^[0-9a-f]{64}$' -or $Fields[2] -cnotmatch '^[1-9][0-9]{0,15}$' -or [long]$Fields[2] -gt 9007199254740991 -or
                 $Fields[3] -cnotmatch '^[a-z0-9]+(-[a-z0-9_]+)+$' -or $Fields[4] -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
                 throw "The signed manifest of ovnfs $Version has a malformed line: $Line"
             }

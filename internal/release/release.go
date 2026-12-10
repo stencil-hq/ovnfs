@@ -153,29 +153,44 @@ func (s Service) Find(ctx context.Context, tag, goos, goarch string) (Binary, er
 	return Binary{Tag: "v" + version, Size: f.Size, SHA256: f.SHA256, URL: answer.Download}, nil
 }
 
-// signedFile fetches the signed manifest of ovnfs version from the service,
-// checks it against s.Keys and returns its entry for t's binary; stable
-// requires the stable channel.
-func (s Service) signedFile(ctx context.Context, version string, t Target, stable bool) (signed.File, error) {
+// ErrNoManifest is the error of [Service.Manifest] for a release the service
+// has no manifest of (404).
+var ErrNoManifest = errors.New("no signed build manifest")
+
+// Manifest fetches the signed manifest of ovnfs version (X.Y.Z) from the
+// service and checks it against s.Keys and that it describes that version.
+func (s Service) Manifest(ctx context.Context, version string) (signed.Manifest, error) {
 	base := s.Origin + "/web/" + Product + "/" + url.PathEscape(version) + "/"
 	manifestName, signatureName := signed.Names(Product)
 	manifest, err := fetchWeb(ctx, base+manifestName, signed.MaxManifest)
 	if err != nil {
-		return signed.File{}, err
+		return signed.Manifest{}, err
 	}
 	signature, err := fetchWeb(ctx, base+signatureName, signed.MaxSignature)
 	if err != nil {
-		return signed.File{}, err
+		return signed.Manifest{}, err
 	}
 	m, err := signed.Verify(manifest, signature, s.Keys)
+	if err != nil {
+		return signed.Manifest{}, err
+	}
+	switch {
+	case m.Product != Product:
+		return signed.Manifest{}, fmt.Errorf("the manifest is for %s, not %s", m.Product, Product)
+	case m.Version != version:
+		return signed.Manifest{}, fmt.Errorf("the manifest is for version %s, not %s", m.Version, version)
+	}
+	return m, nil
+}
+
+// signedFile returns the entry for t's binary of the signed manifest of ovnfs
+// version; stable requires the stable channel.
+func (s Service) signedFile(ctx context.Context, version string, t Target, stable bool) (signed.File, error) {
+	m, err := s.Manifest(ctx, version)
 	if err != nil {
 		return signed.File{}, err
 	}
 	switch {
-	case m.Product != Product:
-		return signed.File{}, fmt.Errorf("the manifest is for %s, not %s", m.Product, Product)
-	case m.Version != version:
-		return signed.File{}, fmt.Errorf("the manifest is for version %s, not %s", m.Version, version)
 	case stable && m.Channel != "stable":
 		return signed.File{}, fmt.Errorf("the manifest is for the %s channel, not stable", m.Channel)
 	}
@@ -191,6 +206,9 @@ func fetchWeb(ctx context.Context, u string, limit int64) ([]byte, error) {
 	body, status, err := get(ctx, u, limit+1)
 	if err != nil {
 		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: %s answered 404", ErrNoManifest, u)
 	}
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("%s answered %d", u, status)

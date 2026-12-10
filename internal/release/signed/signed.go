@@ -142,8 +142,12 @@ var (
 	target    = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9_]+)+$`)
 	source    = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$`)
 	sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	size      = regexp.MustCompile(`^[1-9][0-9]*$`)
+	size      = regexp.MustCompile(`^[1-9][0-9]{0,15}$`)
 )
+
+// MaxSize is the largest file size a manifest may state: 2^53-1, the largest
+// integer every reader (JavaScript's included) holds exactly.
+const MaxSize = 1<<53 - 1
 
 // Verify checks signature over manifest against keys, then parses the manifest.
 // It fails when a size is out of bounds, no key verifies the signature, or the
@@ -210,7 +214,7 @@ func Parse(data []byte) (Manifest, error) {
 			return Manifest{}, fmt.Errorf("manifest line %q is malformed", line)
 		}
 		n, err := strconv.ParseInt(args[1], 10, 64)
-		if err != nil {
+		if err != nil || n > MaxSize {
 			return Manifest{}, fmt.Errorf("manifest line %q is malformed", line)
 		}
 		if names[args[3]] {
