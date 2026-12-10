@@ -4,7 +4,8 @@
 #
 # Downloads the release binary from Stencil's build service
 # ($env:OVNFS_BUILD_URL, default https://build.stencil.so), checks it against
-# the service's SHA-256, installs it as $env:OVNFS_INSTALL_DIR\ovnfs.exe
+# the SHA-256 of the release's build manifest, whose signature by Stencil Labs'
+# release key it checks, installs it as $env:OVNFS_INSTALL_DIR\ovnfs.exe
 # (default %LOCALAPPDATA%\Programs\ovnfs\ovnfs.exe) and adds that folder to
 # the user PATH. `ovnfs update` later replaces it with the latest release.
 
@@ -33,13 +34,82 @@ $Target = switch ($RawArchitecture) {
     "ARM64" { "windows-arm64" }
     default { throw "Unsupported Windows architecture: $RawArchitecture" }
 }
+# The release binary for this host, named by the Go platform (release.Targets).
+$BinaryName = switch ($Target) {
+    "windows-x86_64" { "ovnfs-windows-amd64.exe" }
+    "windows-arm64" { "ovnfs-windows-arm64.exe" }
+}
 
+# Stencil Labs, Inc.'s release signing key (RSA modulus and exponent); the same
+# key ovnfs pins (internal/release/signed/stencil-release.pem).
+$StencilReleaseKeyModulus = "2TicY6aI2WCeyXRkWzQiGpiMU4R7kFR0bF2oj1zlZaG8zlftHHxmlAuJix+AUsalrkBKrJhmsjI3nr1c9aWbvVhDJsiSh7z9u3BEoiGjgqFOp9XwkcCjKeG8MkkoMlWXLEsAk0XqeI3U+7j1CU+0nKabtTHUM1yF/gh2MAOW1p/4Gi1JH+GaB+RR6u0WfxRDxvdNNlgeZ6GW/xGDn/9NeEzFcf6ZH40E4NYrlxDsQrxJvX3Q6pwA47MH1k0cbzOMWp5JK/UC6wDDPtZoCgkSKM3+qMdfOJS5J0CoALTRm4caW5iecqPB/CA+aTY+MM9iRGvcWbWndcUZnMr9Ux+1K94E5/tVkTnCsPUwaYHEpB2tsXjfqLldV4XTeEzI1RXt0xf7cgdmDOyvze49ub6QDpC9u9oPwOa+sAeydeYpBuFPC9PL53xMtmrsfYCTo0OgJJaDdNxM1tLPf4BPxGoQc6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97"
+$StencilReleaseKeyExponent = "AQAB"
+
+# The sha256 the signed manifest of ovnfs $Version lists for $FileName on
+# $Target, after checking the manifest's signature against the pinned key.
+# A non-empty $Channel must match the manifest's. Throws on any mismatch.
+function Get-SignedSha256 {
+    param([string]$Version, [string]$FileName, [string]$Target, [string]$Channel)
+    $Base = "$BuildUrl/web/ovnfs/$Version"
+    $Dir = Join-Path ([System.IO.Path]::GetTempPath()) "ovnfs-manifest-$([System.Guid]::NewGuid())"
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    try {
+        $ManifestPath = Join-Path $Dir "manifest"
+        $SignaturePath = Join-Path $Dir "signature"
+        Invoke-WebRequest -UseBasicParsing -Uri "$Base/ovnfs-build-manifest.json" -OutFile $ManifestPath -TimeoutSec 60
+        Invoke-WebRequest -UseBasicParsing -Uri "$Base/ovnfs-build-manifest.json.sig" -OutFile $SignaturePath -TimeoutSec 60
+        if ((Get-Item -LiteralPath $ManifestPath).Length -gt 65536 -or (Get-Item -LiteralPath $SignaturePath).Length -gt 1024) {
+            throw "The signed manifest of ovnfs $Version or its signature is too large"
+        }
+        $Manifest = [System.IO.File]::ReadAllBytes($ManifestPath)
+        $Signature = [System.IO.File]::ReadAllBytes($SignaturePath)
+    } finally {
+        Remove-Item -Recurse -Force -LiteralPath $Dir -ErrorAction SilentlyContinue
+    }
+
+    $Context = [System.Text.Encoding]::UTF8.GetBytes("stencil.build-manifest.v1`n")
+    $Message = New-Object byte[] ($Context.Length + $Manifest.Length)
+    [System.Array]::Copy($Context, 0, $Message, 0, $Context.Length)
+    [System.Array]::Copy($Manifest, 0, $Message, $Context.Length, $Manifest.Length)
+    $KeyParameters = New-Object System.Security.Cryptography.RSAParameters
+    $KeyParameters.Modulus = [System.Convert]::FromBase64String($StencilReleaseKeyModulus)
+    $KeyParameters.Exponent = [System.Convert]::FromBase64String($StencilReleaseKeyExponent)
+    $Rsa = [System.Security.Cryptography.RSA]::Create()
+    try {
+        $Rsa.ImportParameters($KeyParameters)
+        $Valid = $Rsa.VerifyData(
+            $Message,
+            $Signature,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+            [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    } finally {
+        $Rsa.Dispose()
+    }
+    if (-not $Valid) { throw "The signed manifest of ovnfs $Version does not verify with the release key" }
+
+    $Parsed = [System.Text.Encoding]::UTF8.GetString($Manifest) | ConvertFrom-Json
+    if ($Parsed.v -ne 1 -or $Parsed.product -cne "ovnfs" -or $Parsed.version -cne $Version) {
+        throw "The signed manifest is not for ovnfs $Version"
+    }
+    if ($Channel -and $Parsed.channel -cne $Channel) {
+        throw "The signed manifest of ovnfs $Version is for the $($Parsed.channel) channel, not $Channel"
+    }
+    $Entry = @($Parsed.files | Where-Object { $_.name -ceq $FileName -and $_.target -ceq $Target }) | Select-Object -First 1
+    $Sha256 = "$($Entry.sha256)"
+    if (-not $Entry -or $Sha256 -cnotmatch '^[0-9a-f]{64}$') {
+        throw "The signed manifest of ovnfs $Version lists no $FileName for $Target"
+    }
+    return $Sha256
+}
+
+$RequestedVersion = ""
 if ($Version) {
     if ($Version -notmatch '^v?(\d+\.\d+\.\d+)$') {
         throw "Not a release tag: $Version"
     }
-    Write-Host "Fetching ovnfs v$($Matches[1])..."
-    $ApiUrl = "$BuildUrl/api/products/ovnfs/versions/$($Matches[1])/$Target"
+    $RequestedVersion = $Matches[1]
+    Write-Host "Fetching ovnfs v$RequestedVersion..."
+    $ApiUrl = "$BuildUrl/api/products/ovnfs/versions/$RequestedVersion/$Target"
 } else {
     Write-Host "Fetching the latest release..."
     $ApiUrl = "$BuildUrl/api/products/ovnfs/latest/${Target}?channel=stable"
@@ -49,12 +119,23 @@ try {
 } catch {
     throw "Failed to find an ovnfs build for $Target at ${ApiUrl}: $_"
 }
-$Version = $Answer.build.version
-$ExpectedSha256 = "$($Answer.file.sha256)".ToLowerInvariant()
+$Version = "$($Answer.build.version)"
 $DownloadUrl = $Answer.download
-if (-not $Version -or -not $DownloadUrl -or $ExpectedSha256 -notmatch '^[0-9a-f]{64}$') {
+if ($Version -cnotmatch '^\d+\.\d+\.\d+$' -or "$($Answer.file.name)" -cne $BinaryName -or -not $DownloadUrl) {
     throw "Unexpected answer from $ApiUrl"
 }
+if ($RequestedVersion -and $Version -cne $RequestedVersion) {
+    throw "$ApiUrl answered version $Version, not $RequestedVersion"
+}
+# The build service is not trusted with the checksum: it comes from the
+# release's signed manifest. Latest installs only accept a stable build.
+$RequiredChannel = if ($RequestedVersion) { "" } else { "stable" }
+try {
+    $ExpectedSha256 = Get-SignedSha256 -Version $Version -FileName $BinaryName -Target $Target -Channel $RequiredChannel
+} catch {
+    throw "ovnfs v$Version has no valid release signature for $BinaryName ($Target); refusing to install it: $_"
+}
+Write-Host "ovnfs v${Version}: release signature verified"
 
 $Exe = Join-Path $InstallDir "ovnfs.exe"
 $Old = "$Exe.old"

@@ -28,7 +28,9 @@ irm https://stencil.so/ovnfs.ps1 | iex
 ```
 
 The installers download the latest release binary (Linux, macOS and Windows on
-amd64 and arm64) from `build.stencil.so`, check its SHA-256 and put it in
+amd64 and arm64) from `build.stencil.so`, check it against the release's build
+manifest signed by Stencil Labs' release key (the shell installer needs
+`openssl` for that) and put it in
 `~/.local/bin`, or on Windows in `%LOCALAPPDATA%\Programs\ovnfs`, added to the
 user PATH. `OVNFS_INSTALL_DIR` picks another folder, `--version v0.2.3`
 (`-Version` on Windows) another release. With Go (see `go.mod`):

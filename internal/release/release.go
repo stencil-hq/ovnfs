@@ -2,13 +2,14 @@
 // where release.yml publishes them (see the upload command beside this
 // package). The installers, `ovnfs update` and `ovnfs send` download from there.
 //
-//	bin, err := release.Find(ctx, "", runtime.GOOS, runtime.GOARCH) // the latest
-//	exe, err := bin.Fetch(ctx)                                      // checked against bin.SHA256
+//	bin, err := release.Stencil().Find(ctx, "", runtime.GOOS, runtime.GOARCH) // the latest, as signed
+//	exe, err := bin.Fetch(ctx)                                                // checked against the signed SHA-256
 package release
 
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"github.com/stencil-hq/ovnfs/internal/release/signed"
 )
 
 // Product is the build service product ovnfs is published as.
@@ -50,6 +53,9 @@ type Target struct {
 	Name     string // published file name, e.g. ovnfs-darwin-arm64
 }
 
+// Target is the build service target of t's binary, e.g. macos-arm64.
+func (t Target) Target() string { return t.Platform + "-" + t.Arch }
+
 // Targets are every platform a release ships a binary for (.goreleaser.yaml
 // builds the same set).
 var Targets = map[Platform]Target{
@@ -61,65 +67,141 @@ var Targets = map[Platform]Target{
 	{"windows", "arm64"}: {"windows", "arm64", "ovnfs-windows-arm64.exe"},
 }
 
-// Binary is one published ovnfs binary.
+// Binary is one published ovnfs binary, as its release's signed manifest
+// describes it.
 type Binary struct {
 	Tag    string // release tag, vX.Y.Z
-	Size   int64
-	SHA256 string // lowercase hex
+	Size   int64  // signed
+	SHA256 string // signed, lowercase hex
 	URL    string // presigned download, valid for minutes
 }
 
-// Find asks the build service for the binary of release tag ("" for the
-// latest stable release) for goos/goarch. It fails for a platform no release
-// ships, a tag or platform the service has no build of (404), and an answer
-// that does not name a release binary for the platform with its size and SHA-256.
-func Find(ctx context.Context, tag, goos, goarch string) (Binary, error) {
+// Service is a build service and the keys whose signature its builds'
+// manifests must carry.
+type Service struct {
+	Origin string           // e.g. https://build.stencil.so
+	Keys   []*rsa.PublicKey // trusted release keys
+}
+
+// Stencil is the build service at [URL], trusting only Stencil's pinned release keys.
+func Stencil() Service { return Service{Origin: URL(), Keys: signed.StencilKeys()} }
+
+// Find asks the service for the binary of release tag ("" for the latest
+// stable release) for goos/goarch, then takes its size and SHA-256 from the
+// release's signed manifest, never from the service's answer. It fails for a
+// platform no release ships, a tag or platform the service has no build of
+// (404), an answer that does not name the platform's release binary, and a
+// release without a manifest signed by one of s.Keys for ovnfs at the answered
+// (and requested) version, on the stable channel for the latest, that lists
+// the binary for the platform's target.
+func (s Service) Find(ctx context.Context, tag, goos, goarch string) (Binary, error) {
 	t, ok := Targets[Platform{goos, goarch}]
 	if !ok {
 		return Binary{}, fmt.Errorf("no ovnfs release for %s/%s", goos, goarch)
 	}
-	route := "latest/" + t.Platform + "-" + t.Arch + "?channel=stable"
+	route := "latest/" + t.Target() + "?channel=stable"
 	if tag != "" {
-		route = "versions/" + url.PathEscape(strings.TrimPrefix(tag, "v")) + "/" + t.Platform + "-" + t.Arch
+		route = "versions/" + url.PathEscape(strings.TrimPrefix(tag, "v")) + "/" + t.Target()
 	}
-	u := URL() + "/api/products/" + Product + "/" + route
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return Binary{}, err
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	u := s.Origin + "/api/products/" + Product + "/" + route
+	body, status, err := get(ctx, u, 1<<20)
 	if err != nil {
 		return Binary{}, fmt.Errorf("finding the ovnfs release: %w", err)
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return Binary{}, fmt.Errorf("finding the ovnfs release: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return Binary{}, fmt.Errorf("finding the ovnfs release: %s answered %s %s", u, resp.Status, bytes.TrimSpace(body))
+	if status != http.StatusOK {
+		return Binary{}, fmt.Errorf("finding the ovnfs release: %s answered %d %s", u, status, bytes.TrimSpace(body))
 	}
 	var answer struct {
 		Build struct {
 			Version string `json:"version"`
 		} `json:"build"`
 		File struct {
-			Name   string `json:"name"`
-			Size   int64  `json:"size"`
-			SHA256 string `json:"sha256"`
+			Name string `json:"name"`
 		} `json:"file"`
 		Download string `json:"download"`
 	}
 	if err := json.Unmarshal(body, &answer); err != nil {
 		return Binary{}, fmt.Errorf("finding the ovnfs release: %s: %w", u, err)
 	}
-	bin := Binary{Tag: "v" + answer.Build.Version, Size: answer.File.Size, SHA256: answer.File.SHA256, URL: answer.Download}
-	sum, err := hex.DecodeString(bin.SHA256)
-	if !IsTag(bin.Tag) || answer.File.Name != t.Name || bin.Size <= 0 || err != nil || len(sum) != sha256.Size || bin.URL == "" {
+	version := answer.Build.Version
+	if !IsTag("v"+version) || answer.File.Name != t.Name || answer.Download == "" {
 		return Binary{}, fmt.Errorf("finding the ovnfs release: unexpected answer from %s: %s", u, body)
 	}
-	return bin, nil
+	if tag != "" && version != strings.TrimPrefix(tag, "v") {
+		return Binary{}, fmt.Errorf("finding ovnfs %s: %s answered version %s", tag, u, version)
+	}
+	f, err := s.signedFile(ctx, version, t, tag == "")
+	if err != nil {
+		return Binary{}, fmt.Errorf("ovnfs v%s has no valid release signature for %s (%s); refusing it: %w", version, t.Name, t.Target(), err)
+	}
+	return Binary{Tag: "v" + version, Size: f.Size, SHA256: f.SHA256, URL: answer.Download}, nil
+}
+
+// signedFile fetches the signed manifest of ovnfs version from the service,
+// checks it against s.Keys and returns its entry for t's binary; stable
+// requires the stable channel.
+func (s Service) signedFile(ctx context.Context, version string, t Target, stable bool) (signed.File, error) {
+	base := s.Origin + "/web/" + Product + "/" + url.PathEscape(version) + "/"
+	manifestName, signatureName := signed.Names(Product)
+	manifest, err := fetchWeb(ctx, base+manifestName, signed.MaxManifest)
+	if err != nil {
+		return signed.File{}, err
+	}
+	signature, err := fetchWeb(ctx, base+signatureName, signed.MaxSignature)
+	if err != nil {
+		return signed.File{}, err
+	}
+	m, err := signed.Verify(manifest, signature, s.Keys)
+	if err != nil {
+		return signed.File{}, err
+	}
+	switch {
+	case m.Product != Product:
+		return signed.File{}, fmt.Errorf("the manifest is for %s, not %s", m.Product, Product)
+	case m.Version != version:
+		return signed.File{}, fmt.Errorf("the manifest is for version %s, not %s", m.Version, version)
+	case stable && m.Channel != "stable":
+		return signed.File{}, fmt.Errorf("the manifest is for the %s channel, not stable", m.Channel)
+	}
+	f, ok := m.File(t.Name, t.Target())
+	if !ok {
+		return signed.File{}, fmt.Errorf("the manifest lists no %s for %s", t.Name, t.Target())
+	}
+	return f, nil
+}
+
+// fetchWeb downloads a web file of at most limit bytes.
+func fetchWeb(ctx context.Context, u string, limit int64) ([]byte, error) {
+	body, status, err := get(ctx, u, limit+1)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("%s answered %d", u, status)
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("%s is larger than %d bytes", u, limit)
+	}
+	return body, nil
+}
+
+// get fetches u, reading at most limit bytes of the answer.
+func get(ctx context.Context, u string, limit int64) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return nil, 0, err
+	}
+	return body, resp.StatusCode, nil
 }
 
 // Fetch downloads b, failing unless it has b's size and SHA-256.

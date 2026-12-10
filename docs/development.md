@@ -129,7 +129,13 @@ Pushing a `v*` tag runs the same checks, then
 archives for Linux, macOS and Windows on amd64 and arm64, and
 [`internal/release/upload`](../internal/release/upload/main.go) publish the
 same binaries to Stencil's build service, `build.stencil.so`, which takes the
-run's GitHub OIDC token as proof of the tag:
+run's GitHub OIDC token as proof of the tag. Before that upload, the job writes
+the build manifest (`ovnfs-build-manifest.json`: version, commit and each
+binary's target, size and SHA-256), signs it with Stencil Labs' Cloud KMS key
+through workload identity federation and checks the signature with openssl
+against [`stencil-release.pem`](../internal/release/signed/stencil-release.pem);
+the upload publishes the manifest and its `.sig` beside the binaries and
+refuses to publish a build without a valid signature:
 
 ```sh
 git tag v0.2.0 && git push origin v0.2.0
@@ -140,8 +146,13 @@ archives and `go install …@v0.2.0` alike, and a VCS pseudo-version in a clone.
 
 [`install.sh`](../install.sh) and [`install.ps1`](../install.ps1), which
 `https://stencil.so/ovnfs.sh` and `/ovnfs.ps1` redirect to on `main`, `update`
-and `send` download release binaries from the build service and check their
-SHA-256 there; `OVNFS_BUILD_URL` points all of them, and the upload, at another
+and `send` download release binaries from the build service but take their size
+and SHA-256 only from the release's manifest at
+`/web/ovnfs/<version>/ovnfs-build-manifest.json`, whose signature they check
+against the pinned key; a missing or invalid signature, a manifest for another
+product or version, a canary manifest for a latest-stable request, or one
+listing no file for the host's target refuses the binary before it is run or
+installed. `OVNFS_BUILD_URL` points all of them, and the upload, at another
 origin. The service hosts `ovnfs` because its product table
 (`apps/build/products.go` in the Stencil repository) lets `stencil-hq/ovnfs`
 publish `v<version>` tags.

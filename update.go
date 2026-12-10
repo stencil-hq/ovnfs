@@ -31,7 +31,7 @@ func (cmd *updateCmd) Run(c *cli) error {
 	if err != nil {
 		return fmt.Errorf("finding this binary: %w", err)
 	}
-	updated, err := update(c.ctx, exe, bi)
+	updated, err := update(c.ctx, release.Stencil(), exe, bi)
 	if err != nil || !updated {
 		return err
 	}
@@ -45,9 +45,10 @@ func (cmd *updateCmd) Run(c *cli) error {
 // reports whether it changed anything. A binary go install built, which records
 // the module's checksum unlike a build in a clone, is rebuilt with go install
 // from the latest module version; a release binary is replaced by the latest
-// release's from the build service. A build in a clone is refused: pulling and
-// rebuilding there updates it.
-func update(ctx context.Context, exe string, bi *debug.BuildInfo) (bool, error) {
+// release's from rel, once it matches the size and SHA-256 of the release's
+// signed manifest. A build in a clone is refused: pulling and rebuilding there
+// updates it.
+func update(ctx context.Context, rel release.Service, exe string, bi *debug.BuildInfo) (bool, error) {
 	current, viaGo := bi.Main.Version, bi.Main.Sum != ""
 	if !viaGo && !release.IsTag(current) {
 		return false, fmt.Errorf("ovnfs %s was built in a clone; pull and rebuild it there", current)
@@ -62,7 +63,7 @@ func update(ctx context.Context, exe string, bi *debug.BuildInfo) (bool, error) 
 		latest = strings.TrimSpace(string(out))
 	} else {
 		var err error
-		if bin, err = release.Find(ctx, "", runtime.GOOS, runtime.GOARCH); err != nil {
+		if bin, err = rel.Find(ctx, "", runtime.GOOS, runtime.GOARCH); err != nil {
 			return false, err
 		}
 		latest = bin.Tag

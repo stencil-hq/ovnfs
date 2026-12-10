@@ -1,16 +1,24 @@
 // Command upload publishes a release's binaries to Stencil's build service,
-// which the installers, `ovnfs update` and `ovnfs send` download them from.
+// which the installers, `ovnfs update` and `ovnfs send` download them from,
+// along with the release's signed build manifest (internal/release/signed),
+// which they check every binary against.
 //
-//	go run ./internal/release/upload v1.2.3
+//	go run ./internal/release/upload manifest v1.2.3 # writes the manifest and the message to sign
+//	go run ./internal/release/upload v1.2.3          # publishes binaries, manifest and signature
 //
-// release.yml runs it after GoReleaser, which lists the binaries it built in
-// dist/artifacts.json; every platform in [release.Targets] must be there. It
-// authenticates with the run's GitHub OIDC token for audience build.stencil.so
-// (the job needs `permissions: id-token: write`), which the service accepts
-// from stencil-hq/ovnfs runs of tag v1.2.3. It declares the build (version and
-// every binary's target, size and SHA-256), PUTs each binary to the presigned
-// URL the service returns, then publishes the build. OVNFS_BUILD_URL replaces
-// the service origin.
+// release.yml runs both after GoReleaser, which lists the binaries it built in
+// dist/artifacts.json; every platform in [release.Targets] must be there.
+// `manifest` writes dist/ovnfs-build-manifest.json, describing exactly those
+// binaries and the commit GITHUB_SHA, and dist/build-manifest-message.bin, the
+// bytes Cloud KMS signs into dist/ovnfs-build-manifest.json.sig between the two
+// runs. The second run refuses to publish unless the manifest still describes
+// the binaries it uploads and the signature verifies with the pinned release
+// key. It authenticates with the run's GitHub OIDC token for audience
+// build.stencil.so (the job needs `permissions: id-token: write`), which the
+// service accepts from stencil-hq/ovnfs runs of tag v1.2.3. It declares the
+// build (version and every file's target, size and SHA-256; the manifest and
+// signature as web files), PUTs each file to the presigned URL the service
+// returns, then publishes the build. OVNFS_BUILD_URL replaces the service origin.
 package main
 
 import (
@@ -26,12 +34,21 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/stencil-hq/ovnfs/internal/release"
+	"github.com/stencil-hq/ovnfs/internal/release/signed"
 )
+
+// dist is where GoReleaser leaves its build and the manifest files are written.
+const dist = "dist"
+
+// messageFile is the message CI signs: [signed.Context], then the manifest.
+const messageFile = "build-manifest-message.bin"
 
 // audience is the OIDC audience the build service accepts tokens for.
 const audience = "build.stencil.so"
@@ -63,16 +80,98 @@ func main() {
 	}
 }
 
-// run publishes release tag args[0].
+// run writes the manifest of release tag args[1] for `manifest`, else
+// publishes release tag args[0].
 func run(ctx context.Context, args []string) error {
-	if len(args) != 1 || !release.IsTag(args[0]) {
-		return errors.New("usage: upload vX.Y.Z")
+	switch {
+	case len(args) == 2 && args[0] == "manifest" && release.IsTag(args[1]):
+		return writeManifest(strings.TrimPrefix(args[1], "v"))
+	case len(args) == 1 && release.IsTag(args[0]):
+		return publish(ctx, strings.TrimPrefix(args[0], "v"))
 	}
-	version := strings.TrimPrefix(args[0], "v")
-	files, err := binaries("dist/artifacts.json")
+	return errors.New("usage: upload [manifest] vX.Y.Z")
+}
+
+// writeManifest writes the manifest of version's binaries and the message to sign.
+func writeManifest(version string) error {
+	files, err := binaries(filepath.Join(dist, "artifacts.json"))
 	if err != nil {
 		return err
 	}
+	manifest, err := manifestOf(version, files)
+	if err != nil {
+		return err
+	}
+	name, _ := signed.Names(release.Product)
+	if err := os.WriteFile(filepath.Join(dist, name), manifest, 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dist, messageFile), signed.Message(manifest), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("%s\n", manifest)
+	return nil
+}
+
+var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// manifestOf encodes the stable manifest of version listing files, built from
+// commit GITHUB_SHA.
+func manifestOf(version string, files []file) ([]byte, error) {
+	commit := os.Getenv("GITHUB_SHA")
+	if !commitPattern.MatchString(commit) {
+		return nil, errors.New("GITHUB_SHA is not a commit: run in GitHub Actions")
+	}
+	m := signed.Manifest{V: 1, Product: release.Product, Version: version, Channel: "stable", Commit: commit}
+	for _, f := range files {
+		m.Files = append(m.Files, signed.File{Name: f.Name, Target: f.Platform + "-" + f.Arch, Size: int64(f.Size), SHA256: f.SHA256})
+	}
+	return signed.Encode(m)
+}
+
+// signedManifest returns the manifest and signature files to upload beside
+// files, refusing unless the manifest in dist is exactly the one of version's
+// files and its signature verifies with the pinned release key.
+func signedManifest(version string, files []file) ([]file, error) {
+	want, err := manifestOf(version, files)
+	if err != nil {
+		return nil, err
+	}
+	manifestName, signatureName := signed.Names(release.Product)
+	manifest, err := os.ReadFile(filepath.Join(dist, manifestName))
+	if err != nil {
+		return nil, fmt.Errorf("no build manifest (run upload manifest first): %w", err)
+	}
+	if !bytes.Equal(manifest, want) {
+		return nil, fmt.Errorf("%s does not describe the binaries to upload", manifestName)
+	}
+	signature, err := os.ReadFile(filepath.Join(dist, signatureName))
+	if err != nil {
+		return nil, fmt.Errorf("the build manifest is unsigned; refusing to publish: %w", err)
+	}
+	if _, err := signed.Verify(manifest, signature, signed.StencilKeys()); err != nil {
+		return nil, fmt.Errorf("refusing to publish: %w", err)
+	}
+	return []file{webFile(manifestName, manifest), webFile(signatureName, signature)}, nil
+}
+
+// webFile declares data as a web file the service serves at /web/<product>/<version>/name.
+func webFile(name string, data []byte) file {
+	sum := sha256.Sum256(data)
+	return file{Name: name, Platform: "web", Arch: "wasm32", Kind: "web", Size: len(data), SHA256: hex.EncodeToString(sum[:]), data: data}
+}
+
+// publish uploads version's binaries with their signed manifest and publishes the build.
+func publish(ctx context.Context, version string) error {
+	files, err := binaries(filepath.Join(dist, "artifacts.json"))
+	if err != nil {
+		return err
+	}
+	manifest, err := signedManifest(version, files)
+	if err != nil {
+		return err
+	}
+	files = append(files, manifest...)
 	token, err := oidcToken(ctx)
 	if err != nil {
 		return err

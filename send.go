@@ -51,7 +51,7 @@ func (cmd *sendCmd) Run(c *cli) error {
 		return err
 	}
 	if r.bin == "" {
-		if err := r.install(c.ctx); err != nil {
+		if err := r.install(c.ctx, release.Stencil()); err != nil {
 			return err
 		}
 	}
@@ -104,15 +104,15 @@ func probe(host, bin, at string) (*remote, error) {
 // installScript stores the binary on stdin as $1/ovnfs once it runs there.
 const installScript = `set -e; mkdir -p "$1"; t="$1/.ovnfs.$$"; trap 'rm -f "$t"' EXIT; cat >"$t"; chmod 755 "$t"; "$t" version >/dev/null; mv -f "$t" "$1/ovnfs"`
 
-// install puts the release ovnfs into ~/.local/bin on the machine. The binary is
-// downloaded here and streamed over ssh, so the machine needs no network access
-// of its own.
-func (r *remote) install(ctx context.Context) error {
+// install puts the release ovnfs from rel into ~/.local/bin on the machine. The
+// binary is downloaded here, checked against its release's signed manifest and
+// only then streamed over ssh, so the machine needs no network access of its own.
+func (r *remote) install(ctx context.Context, rel release.Service) error {
 	goos, goarch, err := platform(r.kernel, r.machine)
 	if err != nil {
 		return fmt.Errorf("%s: %w", r.host, err)
 	}
-	bin, err := release.Find(ctx, sendTag(), goos, goarch)
+	bin, err := rel.Find(ctx, sendTag(), goos, goarch)
 	if err != nil {
 		return err
 	}

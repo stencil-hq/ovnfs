@@ -38,6 +38,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # The installers, `ovnfs update` and `ovnfs send` download release
-      # binaries from build.stencil.so, not from the GitHub release.
+      # binaries from build.stencil.so, not from the GitHub release, and
+      # trust only the sizes and SHA-256s of the build manifest signed here
+      # with Stencil Labs' Cloud KMS key. A build that cannot be signed is
+      # never published there.
+      - name: build manifest
+        run: go run ./internal/release/upload manifest "$GITHUB_REF_NAME"
+      # Signs as codesign-ci through workload identity federation; the pool's
+      # attribute condition must admit stencil-hq/ovnfs.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/841329421224/locations/global/workloadIdentityPools/github/providers/github-actions
+          service_account: codesign-ci@stencil-base.iam.gserviceaccount.com
+      - name: sign build manifest
+        run: |
+          gcloud kms asymmetric-sign --project stencil-base --location us --keyring codesign \
+            --key stencil-labs-authenticode --version 1 --digest-algorithm sha256 \
+            --input-file dist/build-manifest-message.bin --signature-file dist/ovnfs-build-manifest.json.sig
+          openssl dgst -sha256 -verify internal/release/signed/stencil-release.pem \
+            -signature dist/ovnfs-build-manifest.json.sig dist/build-manifest-message.bin
       - name: publish to build.stencil.so
         run: go run ./internal/release/upload "$GITHUB_REF_NAME"

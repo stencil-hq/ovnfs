@@ -30,6 +30,11 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(3)
 	}
+	// update_test.go serves this test binary as a release, which update runs
+	// as `ovnfs version` before swapping it in.
+	if len(os.Args) > 1 && os.Args[1] == "version" && os.Getenv("OVNFS_TEST_RELEASE") != "" {
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
 }
 
