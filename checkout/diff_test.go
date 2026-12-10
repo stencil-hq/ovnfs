@@ -222,3 +222,38 @@ func TestBinaryPatchRefusesFilteredPaths(t *testing.T) {
 		t.Fatalf("plain patch of a filtered path: %v", err)
 	}
 }
+
+// TestPatchOfAMovedFolderIsNoMissingCheckout moves a checkout's folder away
+// after a patch read its base: the next patch can no longer read the base's
+// blob and fails with io, never with not_found, which callers read as "no
+// checkout" (issue #129). The change list, which reads no blob, still answers.
+func TestPatchOfAMovedFolderIsNoMissingCheckout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows refuses to rename a folder the daemon holds open")
+	}
+	f := newFixture(t)
+	dir := folder(t, map[string]string{"a.txt": "one\n"})
+	gitRun(t, dir, "init", "-q", "-b", "main")
+	gitRun(t, dir, "config", "core.autocrlf", "false")
+	gitRun(t, dir, "add", "--all")
+	gitRun(t, dir, "commit", "-qm", "init")
+	f.newCheckout(dir, "app")
+	f.put("app", "a.txt", "two\n")
+	ctx := context.Background()
+	if _, err := f.reg.Diff(ctx, api.DiffArgs{Checkout: "app", Binary: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(dir, dir+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range []api.DiffArgs{{Checkout: "app", Binary: true}, {Checkout: "app", Patch: true}} {
+		_, err := f.reg.Diff(ctx, args)
+		if coded, ok := errors.AsType[*Error](err); !ok || coded.Code != "io" || !strings.Contains(coded.Message, "a.txt") {
+			t.Errorf("patch (binary %v) after the folder moved: %v; want code io naming a.txt", args.Binary, err)
+		}
+	}
+	if changes, err := f.reg.Diff(ctx, api.DiffArgs{Checkout: "app"}); err != nil || len(changes.Changes) != 1 {
+		t.Errorf("change list after the folder moved = %+v, %v; want the one change", changes, err)
+	}
+}
