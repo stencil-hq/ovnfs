@@ -4,11 +4,12 @@
 // release being cut by at least a minor version: it is the newest release
 // whose major.minor is below that release's (cutting v0.13.2 → the newest
 // v0.12.x; cutting v1.0.0 → the newest v0.x.y), so installs keep working while
-// a release, and any patch releases of its minor, are still publishing. With no
-// such release the floor stays as it is.
+// a release, and any patch releases of its minor, are still publishing. The
+// rule only ever raises the floor: one set higher by hand (the first release
+// with a signed manifest) stays, as does any floor when no release qualifies.
 //
-//	go run ./internal/release/floor v1.2.3        # floor for cutting v1.2.3; commit, then tag v1.2.3
-//	go run ./internal/release/floor -check v1.2.3 # fails unless the floor is that one
+//	go run ./internal/release/floor v1.2.3        # raise the floor for cutting v1.2.3; commit, then tag v1.2.3
+//	go run ./internal/release/floor -check v1.2.3 # fails while the floor is below that
 //
 // release.yml runs the check before publishing anything.
 package main
@@ -60,6 +61,12 @@ func floorFor(tags []string, cut string) (string, bool) {
 	return strings.TrimPrefix(floor, "v"), floor != ""
 }
 
+// below reports whether floor (X.Y.Z) is lower than want (X.Y.Z), which the
+// floor is then raised to; a floor at or above want stays.
+func below(floor, want string) bool {
+	return release.Compare("v"+floor, "v"+want) < 0
+}
+
 // minor is the first release of tag's major.minor: v1.2.3 → v1.2.0.
 func minor(tag string) string {
 	return tag[:strings.LastIndexByte(tag, '.')] + ".0"
@@ -85,11 +92,11 @@ func run(cut string, check bool) error {
 			return fmt.Errorf("%s has no version floor matching %s", file, pattern)
 		}
 		got := string(data[m[2]:m[3]])
-		if got == want {
+		if !below(got, want) {
 			continue
 		}
 		if check {
-			return fmt.Errorf("%s accepts latest installs from %s, but cutting %s needs %s, the newest release of an earlier minor version: run go run ./internal/release/floor %s and commit before tagging", file, got, cut, want, cut)
+			return fmt.Errorf("%s accepts latest installs from %s, but cutting %s needs at least %s, the newest release of an earlier minor version: run go run ./internal/release/floor %s and commit before tagging", file, got, cut, want, cut)
 		}
 		updated := append(append(append([]byte{}, data[:m[2]]...), want...), data[m[3]:]...)
 		if err := os.WriteFile(file, updated, 0o644); err != nil {
