@@ -22,3 +22,8 @@ archives:
 
 changelog:
   sort: asc
+
+# A re-run of the release job (say after the build.stencil.so upload failed)
+# finds the GitHub release published and replaces its files.
+release:
+  replace_existing_artifacts: true

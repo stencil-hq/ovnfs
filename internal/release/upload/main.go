@@ -11,14 +11,12 @@
 // `manifest` writes dist/ovnfs-build-manifest.txt, describing exactly those
 // binaries and their source GITHUB_REPOSITORY@GITHUB_SHA, and
 // dist/build-manifest-message.bin, the bytes Cloud KMS signs into
-// dist/ovnfs-build-manifest.txt.sig between the two runs; it also copies the
-// binaries to dist/publish under their published names, and release.yml
-// attests their provenance, the manifest's and the archives'. The second run
+// dist/ovnfs-build-manifest.txt.sig between the two runs. The second run
 // refuses to publish unless the manifest still describes the binaries it
-// uploads and the signature verifies with the pinned release key. It authenticates with the run's GitHub
-// OIDC token for audience build.stencil.so (the job needs
-// `permissions: id-token: write`), which the
-// service accepts from stencil-hq/ovnfs runs of tag v1.2.3. It declares the
+// uploads and the signature verifies with the pinned release key. It
+// authenticates with the run's GitHub OIDC token for audience build.stencil.so
+// (the job needs `permissions: id-token: write`), which the service accepts
+// from stencil-hq/ovnfs runs of tag v1.2.3. It declares the
 // build (version and every file's target, size and SHA-256; the manifest and
 // signature as web files), PUTs each file to the presigned URL the service
 // returns, then publishes the build. OVNFS_BUILD_URL replaces the service origin.
@@ -51,10 +49,6 @@ const dist = "dist"
 
 // messageFile is the message CI signs: [signed.Context], then the manifest.
 const messageFile = "build-manifest-message.bin"
-
-// publishDir holds copies of the binaries under the names the build service
-// publishes them as.
-const publishDir = "publish"
 
 // audience is the OIDC audience the build service accepts tokens for.
 const audience = "build.stencil.so"
@@ -111,16 +105,6 @@ func writeManifest(version string) error {
 	name, _ := signed.Names(release.Product)
 	if err := os.WriteFile(filepath.Join(dist, name), manifest, 0o644); err != nil {
 		return err
-	}
-	// The binaries under their published names, for release.yml to attest:
-	// GoReleaser leaves them all named ovnfs or ovnfs.exe.
-	if err := os.MkdirAll(filepath.Join(dist, publishDir), 0o755); err != nil {
-		return err
-	}
-	for _, f := range files {
-		if err := os.WriteFile(filepath.Join(dist, publishDir, f.Name), f.data, 0o644); err != nil {
-			return err
-		}
 	}
 	if err := os.WriteFile(filepath.Join(dist, messageFile), signed.Message(manifest), 0o644); err != nil {
 		return err
