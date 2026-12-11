@@ -543,6 +543,26 @@ late ref failure leaves any merged files as uncommitted edits rather than
 advancing the branch against a different tip. `apply CHECKOUT --branch NAME`
 can create or fast-forward a branch that is not checked out, touching no file.
 
+### Landing into another checkout: `land --into`
+
+`land CHECKOUT --into OTHER` puts the commits on the branch checked out in
+checkout OTHER instead of the folder's: a part of a larger change, forked from
+the checkout that holds it, goes back onto that checkout's branch. OTHER's
+branch fast-forwards to CHECKOUT's HEAD, its index follows, and the files those
+commits change merge into OTHER against its HEAD. A file OTHER left alone takes
+CHECKOUT's version, OTHER's uncommitted edits stay on top, and an edit the
+commits already hold, such as one a fork inherited from OTHER and committed,
+is no conflict. The folder is not written.
+
+The refusals of a land into the folder hold for OTHER in its place: a detached
+HEAD there, a branch holding commits CHECKOUT's are not based on (as for a
+checkout that never held that branch's commit), staged changes on the commits'
+paths, and conflicting files. `--markers` writes the conflict markers into
+OTHER, `--rebase` replays the commits onto OTHER's moved branch, and
+`--skip-dirty` and `--dry-run` work as without `--into`. OTHER is a checkout
+on this machine with a git directory. Such a land never marks CHECKOUT stale,
+since its folder does not hold the commits.
+
 ## Pulling the folder in: `pull`
 
 `pull CHECKOUT [--dry-run]` is apply in reverse: it merges into the checkout

@@ -14,7 +14,8 @@ import (
 // `git commit` there would have left. The branch fast-forwards to the
 // checkout's HEAD, its index follows for the paths those commits changed, and
 // the checkout's files for those paths merge into the folder as an atomic
-// Apply merges them, so the folder's own uncommitted edits stay on top.
+// Apply merges them, so the folder's own uncommitted edits stay on top. With
+// Into, another checkout takes the folder's place (see landInto).
 //
 // Everything that can refuse does so before the folder is written: a detached
 // HEAD there, a branch holding commits the checkout's HEAD lacks, staged
@@ -38,6 +39,9 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 	if err != nil {
 		return api.LandReply{}, err
 	}
+	if args.Into != "" {
+		return r.landInto(ctx, h, args, changes)
+	}
 	name, meta := h.meta.Name, h.base.view.Meta()
 	if meta.Remote != nil {
 		return api.LandReply{}, failure("invalid", "checkout %s is attached from %s; its folder is not on this machine", name, meta.Remote.Source)
@@ -54,6 +58,21 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 		return api.LandReply{}, err
 	}
 	defer release()
+	return r.land(ctx, h, args, landTarget{repo: repo, where: meta.Dir, again: "ovnfs land " + name}, changes)
+}
+
+// landTarget is where a land puts a checkout's commits: its folder, or with
+// into set, that checkout.
+type landTarget struct {
+	repo  *git.Repo
+	where string // the folder or the checkout's path, for the reply and messages
+	again string // the command that lands again
+	into  *checkoutRecord
+}
+
+// land is Land on target, with the merge locks of h and the target held.
+func (r *Registry) land(ctx context.Context, h *checkoutRecord, args api.LandArgs, target landTarget, changes *changeLog) (api.LandReply, error) {
+	name, repo, where := h.meta.Name, target.repo, target.where
 	// Read before the checkout is, so that a change made since moves it on.
 	seen := r.touched(h)
 	branch, err := repo.CurrentBranch()
@@ -61,7 +80,10 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 		return api.LandReply{}, coded(err)
 	}
 	if branch == "" {
-		return api.LandReply{}, failure("conflict", "HEAD is detached in %s, so there is no branch to land on; `ovnfs apply %s --branch NAME` brings the commits as a branch", meta.Dir, name)
+		if target.into != nil {
+			return api.LandReply{}, failure("conflict", "HEAD is detached in checkout %s, so there is no branch to land on; check out a branch there, then land again", target.into.meta.Name)
+		}
+		return api.LandReply{}, failure("conflict", "HEAD is detached in %s, so there is no branch to land on; `ovnfs apply %s --branch NAME` brings the commits as a branch", where, name)
 	}
 	old, err := repo.Head(ctx)
 	if err != nil {
@@ -77,6 +99,9 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 		return api.LandReply{}, coded(err)
 	}
 	if tip == "" || old == "" {
+		if target.into != nil {
+			return api.LandReply{}, failure("conflict", "both checkouts need a commit before landing")
+		}
 		return api.LandReply{}, failure("conflict", "both the folder and checkout need a commit before landing")
 	}
 	refused := func(err error) error {
@@ -85,14 +110,22 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 		case !ok:
 			return codedTransfer(err)
 		case conflict.Diverged:
-			return failure("conflict", "%s in %s holds commits the checkout's are not based on; use `ovnfs land %s --rebase` for a clean checkout, or inside the checkout run `git fetch %s %s && git rebase --autostash FETCH_HEAD`, then land again",
-				branch, meta.Dir, name, shellQuote(meta.Dir), branch)
+			return failure("conflict", "%s in %s holds commits the checkout's are not based on; use `%s --rebase` for a clean checkout, or inside the checkout run `git fetch %s %s && git rebase --autostash FETCH_HEAD`, then land again",
+				branch, where, target.again, shellQuote(where), branch)
 		case len(conflict.Staged) != 0:
-			return failure("conflict", "%s in %s, which the checkout's commits change too; commit or unstage them there, then land again", conflict, meta.Dir)
+			return failure("conflict", "%s in %s, which the checkout's commits change too; commit or unstage them there, then land again", conflict, where)
 		}
-		return failure("conflict", "%s in %s; land again", conflict, meta.Dir)
+		return failure("conflict", "%s in %s; land again", conflict, where)
 	}
-	commit, changed, err := repo.LandBranch(ctx, gitdir, branch, old, tip, true)
+	var commit string
+	var changed []git.BranchChange
+	if target.into == nil {
+		commit, changed, err = repo.LandBranch(ctx, gitdir, branch, old, tip, true)
+	} else if err = basedOn(private, old, branch); err == nil {
+		// The checkout reads only its own objects: one that never held the
+		// target's HEAD cannot be based on it.
+		commit, changed, err = repo.LandBranch(ctx, gitdir, branch, old, tip, true)
+	}
 	plan := landFiles{ctx: ctx}
 	if conflict, ok := errors.AsType[*git.BranchConflict](err); args.Rebase && ok && conflict.Diverged {
 		clean, checkErr := private.IndexMatches(ctx, tip)
@@ -125,7 +158,7 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 	if err != nil {
 		return api.LandReply{}, refused(err)
 	}
-	reply := api.LandReply{Old: old, Source: meta.Dir, Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}, Branch: branch, Commit: commit}
+	reply := api.LandReply{Old: old, Source: where, Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}, Branch: branch, Commit: commit}
 	if commit == old && plan.replayed {
 		reply.ReplayedFrom = tip
 		return reply, nil
@@ -141,18 +174,23 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 	if err != nil {
 		return api.LandReply{}, coded(err)
 	}
+	instead := ", or `ovnfs apply " + name + "` merges them as uncommitted edits"
+	if target.into != nil {
+		instead = ""
+	}
 	switch {
 	case plan.replayed && len(left) != 0:
 		return api.LandReply{}, failure("conflict", "checkout %s has uncommitted source changes in %s; commit them or rebase manually", name, pathList(left))
 	case len(landed) != 0:
 		return api.LandReply{}, failure("conflict", "checkout %s has uncommitted changes in %s on top of the commits that change it; commit them there, then land again", name, pathList(landed))
 	case len(left) != 0 && !args.SkipDirty && commit == old:
-		return api.LandReply{}, failure("conflict", "checkout %s holds no commit beyond %s, only uncommitted source changes in %s; commit them there, then land, or `ovnfs apply %s` merges them as uncommitted edits", name, branch, pathList(left), name)
+		return api.LandReply{}, failure("conflict", "checkout %s holds no commit beyond %s, only uncommitted source changes in %s; commit them there, then land%s", name, branch, pathList(left), instead)
 	case len(left) != 0 && !args.SkipDirty:
-		return api.LandReply{}, failure("conflict", "checkout %s has uncommitted source changes in %s; commit them there, then land again, or `ovnfs land %s --skip-dirty` lands only its commits and leaves them in the checkout", name, pathList(left), name)
+		return api.LandReply{}, failure("conflict", "checkout %s has uncommitted source changes in %s; commit them there, then land again, or `%s --skip-dirty` lands only its commits and leaves them in the checkout", name, pathList(left), target.again)
 	}
 	reply.Left = len(left)
-	settled := !args.DryRun && len(left) == 0
+	// Only a land into the folder can leave the checkout with nothing the folder lacks.
+	settled := !args.DryRun && len(left) == 0 && target.into == nil
 	if commit == old {
 		if settled {
 			reply.Purge, err = r.markStale(ctx, h, seen, plan.live, tip)
@@ -160,14 +198,14 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 		return reply, err
 	}
 	for _, captured := range h.base.view.Repos() {
-		if captured.Path == "" && captured.Head != "" && captured.Head != old && !plan.replayed {
+		if target.into == nil && captured.Path == "" && captured.Head != "" && captured.Head != old && !plan.replayed {
 			if plan.captured, err = gitLeaves(ctx, private, captured.Head); err != nil {
 				return api.LandReply{}, coded(err)
 			}
 			break
 		}
 	}
-	if plan.replayed || plan.captured != nil {
+	if target.into == nil && (plan.replayed || plan.captured != nil) {
 		if plan.old, err = gitLeaves(ctx, repo, old); err != nil {
 			return api.LandReply{}, coded(err)
 		}
@@ -178,7 +216,12 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 			return api.LandReply{}, codedTransfer(err)
 		}
 	}
-	files, err := r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, land: &plan, changes: changes})
+	var files api.ApplyReply
+	if target.into == nil {
+		files, err = r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, land: &plan, changes: changes})
+	} else {
+		files, err = r.mergeInto(ctx, h, target, old, &plan, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, changes: changes})
+	}
 	if err != nil {
 		return api.LandReply{}, err
 	}
@@ -190,7 +233,7 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 	}
 	if !args.DryRun {
 		if _, _, err := repo.LandBranch(ctx, gitdir, branch, old, commit, false); err != nil {
-			return api.LandReply{}, failure("conflict", "the checkout's files are merged into %s as uncommitted edits, but %s did not move: %v", meta.Dir, branch, refused(err))
+			return api.LandReply{}, failure("conflict", "the checkout's files are merged into %s as uncommitted edits, but %s did not move: %v", where, branch, refused(err))
 		}
 	}
 	if plan.replayed {

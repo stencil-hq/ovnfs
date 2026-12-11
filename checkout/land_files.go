@@ -228,11 +228,19 @@ func (l *landFiles) readTheirs(p string, id store.OID) ([]byte, error) {
 // gitLeaves projects the regular and symlink entries Git tracks onto the
 // merge's file representation; Git links have no file payload to merge.
 func gitLeaves(ctx context.Context, repo *git.Repo, rev string) (map[string]store.File, error) {
+	files, _, err := gitTree(ctx, repo, rev)
+	return files, err
+}
+
+// gitTree is gitLeaves with each leaf's git object ID, which differs from the
+// leaf's ID in a repository of another object format.
+func gitTree(ctx context.Context, repo *git.Repo, rev string) (map[string]store.File, map[string]string, error) {
 	entries, err := repo.LsTree(ctx, rev)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	files := make(map[string]store.File, len(entries))
+	oids := make(map[string]string, len(entries))
 	var objects *git.Objects
 	for _, e := range entries {
 		if e.Type != "blob" {
@@ -243,17 +251,18 @@ func gitLeaves(ctx context.Context, repo *git.Repo, rev string) (map[string]stor
 			if objects == nil {
 				objects, err = repo.Objects()
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				defer objects.Close()
 			}
 			data, err := objects.Blob(e.OID)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			id = blobID(data)
 		}
 		files[e.Path] = store.File{ID: id, Mode: e.Mode}
+		oids[e.Path] = e.OID
 	}
-	return files, nil
+	return files, oids, nil
 }

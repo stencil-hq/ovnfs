@@ -24,14 +24,15 @@ var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob"
 // "diff.paths" (DiffArgs.Paths), "diff.stat" (DiffArgs.Stat),
 // "new.base_checkout" (NewArgs.Base takes a checkout's name),
 // "glob.git_markers" (GlobArgs.GitMarkers), "land.rebase" (LandArgs.Rebase),
-// "land.skip_dirty" (LandArgs.SkipDirty), "new.session" (NewArgs.Session),
+// "land.skip_dirty" (LandArgs.SkipDirty), "land.into" (LandArgs.Into),
+// "new.session" (NewArgs.Session),
 // "fork.session" (ForkArgs.Session), "rm.if_id" (RmArgs.IfID),
 // "rm.if_touched" (RmArgs.IfTouched), "drop.if_unused" (DropArgs.IfUnused,
 // with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls),
 // and "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch).
 var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snapshots", "prune.sticky_snapshots", "stop.keep_mount",
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
-	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice}
+	"land.skip_dirty", "land.into", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice}
 
 // FeatureTouchSplice advertises binary post-merge splice batches to the local omp daemon.
 const FeatureTouchSplice = "touch.splice"
@@ -360,6 +361,12 @@ type LandArgs struct {
 	// which land would merge along, and a replay's are still refused.
 	SkipDirty bool        `json:"skip_dirty,omitempty"`
 	Touch     *TouchRoute `json:"touch,omitempty"`
+	// Into names another local checkout to land on instead of the folder: the
+	// branch checked out in its private git directory fast-forwards, and the
+	// files merge into it against its HEAD, so its uncommitted edits stay, the
+	// ones the commits already hold included. Source in the reply is its path.
+	// The folder and the checkout's stale mark are left alone.
+	Into string `json:"into,omitempty"`
 }
 
 // LandReply reports the files land merged as ApplyReply does, with Branch
