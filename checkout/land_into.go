@@ -1,6 +1,7 @@
 package checkout
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -116,9 +117,10 @@ func basedOn(private *git.Repo, old, branch string) error {
 // version stays, one it changed otherwise merges as text against old's, and
 // anything else is a conflict; with any conflict, nothing is written. Where
 // git checks a path out with CRLF line endings in the target, old's version
-// and a commit's blob merge and land in that form. A submodule's commit has
-// no file to merge. The target's freeze lock is held throughout, as a pull
-// holds it, so its file calls wait.
+// and a commit's blob (or a replay's file) merge and land in that form, unless
+// the target holds the file with LF line endings. A submodule's commit has no
+// file to merge. The target's freeze lock is held throughout, as a pull holds
+// it, so its file calls wait.
 func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target landTarget, l *landFiles, o mergeOptions) (reply api.ApplyReply, err error) {
 	t := target.into
 	var placed []string // the target's paths written
@@ -158,14 +160,17 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		}
 		return store.File{ID: id, Mode: c.OldMode}, nil
 	}
-	theirs := func(c git.BranchChange) (store.File, []byte, error) {
+	// theirs is h's version of c's path, and whether that is in git's blob
+	// form or a replay's checkout of it, which the target's checkout form
+	// applies to.
+	theirs := func(c git.BranchChange) (store.File, []byte, bool, error) {
 		p := c.Path
 		f, isDir, err := leafAt(filepath.Join(l.worktree, filepath.FromSlash(p)))
 		if err != nil || isDir || f.ID == "" {
-			return store.File{}, nil, err
+			return store.File{}, nil, false, err
 		}
 		data, err := l.readTheirs(p, f.ID)
-		return f, data, err
+		return f, data, l.replayed, err
 	}
 	if !l.replayed {
 		// h's files as they are now, which the uncommitted check found to be
@@ -248,22 +253,22 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 				pointers[p] = pointer
 			}
 		}
-		theirs = func(c git.BranchChange) (store.File, []byte, error) {
+		theirs = func(c git.BranchChange) (store.File, []byte, bool, error) {
 			p := c.Path
 			if !l.inherited[p] {
 				f := to[p]
 				if f.ID == "" || f.Mode == store.ModeDir {
-					return store.File{}, nil, nil
+					return store.File{}, nil, false, nil
 				}
 				data, err := h.base.view.Content(p, f.ID)
-				return f, data, err
+				return f, data, false, err
 			}
 			if c.NewID == "" || c.NewMode == gitlinkMode {
-				return store.File{}, nil, nil
+				return store.File{}, nil, false, nil
 			}
 			data, err := blobs.Blob(c.NewID)
 			if err != nil {
-				return store.File{}, nil, err
+				return store.File{}, nil, false, err
 			}
 			if pointer, ok := pointers[p]; ok {
 				// The live file is the object the pointer stands for when
@@ -273,18 +278,15 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 				var object []byte
 				if regular(live) {
 					if object, err = h.base.view.Content(p, live.ID); err != nil {
-						return store.File{}, nil, err
+						return store.File{}, nil, false, err
 					}
 				}
 				if sum := sha256.Sum256(object); object == nil || int64(len(object)) != pointer.Size || hex.EncodeToString(sum[:]) != pointer.OID {
-					return store.File{}, nil, failure("unsupported", "cannot land %s into checkout %s: it is a Git LFS file checkout %s holds as it started, not as committed", p, t.meta.Name, h.meta.Name)
+					return store.File{}, nil, false, failure("unsupported", "cannot land %s into checkout %s: it is a Git LFS file checkout %s holds as it started, not as committed", p, t.meta.Name, h.meta.Name)
 				}
-				return store.File{ID: blobID(object), Mode: c.NewMode}, object, nil
+				return store.File{ID: blobID(object), Mode: c.NewMode}, object, false, nil
 			}
-			if o, ok := worktree[p]; ok {
-				data = o.worktree(data)
-			}
-			return store.File{ID: blobID(data), Mode: c.NewMode}, data, nil
+			return store.File{ID: blobID(data), Mode: c.NewMode}, data, true, nil
 		}
 	}
 	s := sides{ours: "in checkout " + t.meta.Name, theirs: "in checkout " + h.meta.Name,
@@ -300,7 +302,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			fail := func(err error) (api.ApplyReply, error) {
 				return api.ApplyReply{}, coded(fmt.Errorf("%s: %w", p, err))
 			}
-			f, data, err := theirs(c)
+			f, data, blobForm, err := theirs(c)
 			if err != nil {
 				return fail(err)
 			}
@@ -311,6 +313,12 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			ours, current, isDir, err := overlayLeaf(t.fs, p)
 			if err != nil {
 				return fail(err)
+			}
+			form, crlf := worktree[p]
+			crlf = crlf && !isDir && !lfForm(ours, current)
+			if crlf && blobForm {
+				data = form.worktree(data)
+				f.ID = blobID(data)
 			}
 			// A file the target holds as old has, in its work-tree form (line
 			// endings converted), takes h's version as an untouched one would.
@@ -324,12 +332,12 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 				}
 			}
 			var baseData []byte // old's version as the target's work tree holds it
-			if o, ok := worktree[p]; ok && b != ours && regular(b) {
+			if crlf && b != ours && ours != f && regular(b) {
 				blob, err := objects.Blob(c.OldID)
 				if err != nil {
 					return fail(err)
 				}
-				baseData = o.worktree(blob)
+				baseData = form.worktree(blob)
 				b.ID = blobID(baseData)
 			}
 			read := func(store.File) ([]byte, error) {
@@ -410,6 +418,12 @@ func checkoutEOLs(ctx context.Context, repo *git.Repo, changes []git.BranchChang
 		}
 	}
 	return out, nil
+}
+
+// lfForm reports a file whose lines end in LF alone, as git did not check it
+// out under a CRLF rule.
+func lfForm(f store.File, data []byte) bool {
+	return regular(f) && bytes.IndexByte(data, '\n') >= 0 && !bytes.Contains(data, []byte("\r\n"))
 }
 
 // regularMode reports a git tree mode of a regular file.

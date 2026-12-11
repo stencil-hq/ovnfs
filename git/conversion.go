@@ -29,9 +29,11 @@ func (r *Repo) Conversion(ctx context.Context) (Conversion, error) {
 	for e := range cfg.All() {
 		switch e.Key {
 		case "core.autocrlf":
-			// A valueless key is boolean true; the last assignment wins.
-			c.AutoCRLF = !e.HasValue || !isFalse(e.Value)
+			// The last assignment wins; a value git cannot parse, which
+			// stops git, counts as true.
 			input = e.HasValue && strings.EqualFold(e.Value, "input")
+			on, err := e.Bool()
+			c.AutoCRLF = input || on || err != nil
 			continue
 		case "core.eol":
 			// Any other value leaves it unset, as git does.
@@ -57,13 +59,4 @@ func (r *Repo) Conversion(ctx context.Context) (Conversion, error) {
 		c.TextCRLF = runtime.GOOS == "windows" // git for Windows' native line ending
 	}
 	return c, nil
-}
-
-// isFalse reports git's spellings of a false boolean.
-func isFalse(value string) bool {
-	switch strings.ToLower(value) {
-	case "false", "no", "off", "0", "":
-		return true
-	}
-	return false
 }

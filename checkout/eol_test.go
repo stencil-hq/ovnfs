@@ -41,11 +41,11 @@ func TestCheckoutEOLMatchesGit(t *testing.T) {
 	gitRun(t, dir, "add", ".gitattributes")
 	gitRun(t, dir, "commit", "-qm", "attributes")
 
-	for _, eol := range []string{"", "lf", "crlf"} {
+	for _, eol := range []string{"", "lf", "crlf", "native"} {
 		if eol != "" {
 			gitRun(t, dir, "config", "core.eol", eol)
 		}
-		for _, autocrlf := range []string{"false", "true", "input"} {
+		for _, autocrlf := range []string{"false", "true", "input", "00", "Yes"} {
 			gitRun(t, dir, "config", "core.autocrlf", autocrlf)
 			for d := range attrs {
 				if err := os.RemoveAll(filepath.Join(dir, d)); err != nil {

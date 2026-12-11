@@ -209,21 +209,27 @@ func TestLandIntoLeavesInheritedWork(t *testing.T) {
 // TestLandIntoCRLFCheckout lands into a checkout git checks text out of with
 // CRLF line endings: the base merges in that form, so edits of different lines
 // on both sides merge, and the part of an inherited edit the fork committed
-// lands as git checks it out, not as its blob.
+// lands as git checks it out, not as its blob, also when replayed with
+// --rebase. Files the checkouts hold with LF line endings merge and land so.
 func TestLandIntoCRLFCheckout(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		attributes string   // the folder's .gitattributes
 		config     []string // the folder repository's git config
+		nl         string   // the line ending of the checkouts' files
+		rebase     bool     // work commits since part forked, so part's commits replay
 	}{
-		{name: "eol attribute", attributes: "*.txt text eol=crlf\n"},
-		{name: "core.autocrlf", config: []string{"core.autocrlf", "true"}},
+		{name: "eol attribute", attributes: "*.txt text eol=crlf\n", nl: "\r\n"},
+		{name: "core.autocrlf", config: []string{"core.autocrlf", "true"}, nl: "\r\n"},
+		{name: "core.autocrlf, rebased", config: []string{"core.autocrlf", "true"}, nl: "\r\n", rebase: true},
+		{name: "LF files under core.autocrlf", config: []string{"core.autocrlf", "true"}, nl: "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateGit(t)
+			lines := func(s string) string { return strings.ReplaceAll(s, "\n", tc.nl) }
 			f := &landFixture{fixture: newFixture(t), work: t.TempDir()}
-			// a.txt and b.txt as git checks them out.
-			f.dir = folder(t, map[string]string{".gitattributes": tc.attributes, "a.txt": "one\r\ntwo\r\nthree\r\n", "b.txt": "b\r\n"})
+			// a.txt and b.txt as git checks them out, or as a tool wrote them.
+			f.dir = folder(t, map[string]string{".gitattributes": tc.attributes, "a.txt": lines("one\ntwo\nthree\n"), "b.txt": lines("b\n")})
 			gitRun(t, f.dir, "init", "-q", "-b", "main")
 			if tc.config != nil {
 				gitRun(t, f.dir, append([]string{"config"}, tc.config...)...)
@@ -233,28 +239,34 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 			if _, err := f.reg.New(context.Background(), api.NewArgs{Dir: f.dir, Name: "work"}); err != nil {
 				t.Fatal(err)
 			}
-			f.put("work", "b.txt", "B\r\nmore\r\n") // part's to inherit
+			f.put("work", "b.txt", lines("B\nmore\n")) // part's to inherit
 			if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
 				t.Fatal(err)
 			}
-			f.put("work", "a.txt", "one\r\ntwo\r\nthree, work's\r\n")
-			f.put("work", "b.txt", "b\r\n") // set aside
-			work := t.TempDir()
-			write(t, filepath.Join(work, ".gitattributes"), tc.attributes)
-			want := f.commitIn("part", work, "part", map[string]string{"a.txt": "ONE\r\ntwo\r\nthree\r\n", "b.txt": "B\r\n"})
-			f.put("part", "b.txt", "B\r\nmore\r\n") // the rest left out, as git add -p does
+			worktree := func() string {
+				dir := t.TempDir()
+				write(t, filepath.Join(dir, ".gitattributes"), tc.attributes)
+				return dir
+			}
+			if tc.rebase {
+				f.commitIn("work", worktree(), "work's", map[string]string{"c.txt": lines("work's c\n")})
+			}
+			f.put("work", "a.txt", lines("one\ntwo\nthree, work's\n"))
+			f.put("work", "b.txt", lines("b\n")) // set aside
+			want := f.commitIn("part", worktree(), "part", map[string]string{"a.txt": lines("ONE\ntwo\nthree\n"), "b.txt": lines("B\n")})
+			f.put("part", "b.txt", lines("B\nmore\n")) // the rest left out, as git add -p does
 			if blob := f.git("part", "cat-file", "blob", "HEAD:a.txt"); strings.Contains(blob, "\r") {
 				t.Fatalf("part committed a.txt as %q; want LF line endings", blob)
 			}
 
-			reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
-			if err != nil || reply.Refused {
+			reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work", Rebase: tc.rebase})
+			if err != nil || reply.Refused || tc.rebase != (reply.ReplayedFrom == want) {
 				t.Fatalf("land = %+v, %v; want the edits merged", reply, err)
 			}
-			if got := f.git("work", "rev-parse", "HEAD"); got != want {
+			if got := f.git("work", "rev-parse", "HEAD"); !tc.rebase && got != want {
 				t.Errorf("work's HEAD = %s; want part's commit %s", got, want)
 			}
-			for p, data := range map[string]string{"a.txt": "ONE\r\ntwo\r\nthree, work's\r\n", "b.txt": "B\r\n"} {
+			for p, data := range map[string]string{"a.txt": lines("ONE\ntwo\nthree, work's\n"), "b.txt": lines("B\n")} {
 				if got := f.read("work", p); got != data {
 					t.Errorf("work's %s = %q; want %q", p, got, data)
 				}
