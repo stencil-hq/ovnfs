@@ -573,8 +573,9 @@ the stash until they are resolved. `--markers` is refused with `--into`.
 `--rebase` replays the commits onto OTHER's moved branch, and `--skip-dirty`
 and `--dry-run` work as without `--into`. Both checkouts are on this machine,
 with git directories of the same repository, and a commit touching a path
-outside CHECKOUT's source paths is refused. Such a land never marks CHECKOUT
-stale, since its folder does not hold the commits.
+outside CHECKOUT's source paths is refused, as is a Git LFS file CHECKOUT
+holds as it started whose committed pointer names another object. Such a land
+never marks CHECKOUT stale, since its folder does not hold the commits.
 
 ## Pulling the folder in: `pull`
 

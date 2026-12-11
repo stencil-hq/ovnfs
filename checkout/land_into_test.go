@@ -207,25 +207,51 @@ func TestLandIntoLeavesInheritedWork(t *testing.T) {
 }
 
 // TestLandIntoInheritedLFSFile lands a fork that committed, as git-lfs stores
-// it, the file it inherited: the pointer stands for the file both checkouts
-// hold, so that file stays and the pointer text never reaches the target.
+// it, a file it holds as it inherited it. When the pointer names that file,
+// the file stays and the pointer text never reaches the target; a pointer
+// naming another object is refused; a file git-lfs does not store is text.
 func TestLandIntoInheritedLFSFile(t *testing.T) {
-	f := newLandFixture(t, "main")
 	object := "a large file, in progress\n"
 	sum := sha256.Sum256([]byte(object))
 	pointer := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%x\nsize %d\n", sum, len(object))
-	f.put("work", "b.txt", object)
-	if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
-		t.Fatal(err)
-	}
-	f.commitIn("part", t.TempDir(), "large file", map[string]string{"b.txt": pointer})
-	f.put("part", "b.txt", object)
-	reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
-	if err != nil || len(reply.Conflicts)+len(reply.Applied)+len(reply.Merged) != 0 {
-		t.Fatalf("land = %+v, %v; want the pointer landed with nothing written", reply, err)
-	}
-	if got := f.read("work", "b.txt"); got != object {
-		t.Errorf("work b.txt = %q, want the object", got)
+	for _, tc := range []struct {
+		name    string
+		lfs     bool   // b.txt has filter=lfs
+		pointer string // what part commits as b.txt
+		refused string // the land fails saying this; "" lands it, nothing written for lfs
+	}{
+		{name: "pointer to the file", lfs: true, pointer: pointer},
+		{name: "pointer to another file", lfs: true, pointer: strings.Replace(pointer, "size ", "size 1", 1), refused: "it is a Git LFS file"},
+		{name: "not stored by git-lfs", pointer: strings.Replace(pointer, "size ", "size 1", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLandFixture(t, "main")
+			if tc.lfs {
+				f.commit("lfs", map[string]string{".gitattributes": "b.txt filter=lfs\n"})
+			}
+			f.put("work", "b.txt", object)
+			if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
+				t.Fatal(err)
+			}
+			f.commitIn("part", t.TempDir(), "large file", map[string]string{"b.txt": tc.pointer})
+			f.put("part", "b.txt", object)
+			reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
+			switch {
+			case tc.refused != "":
+				if err == nil || !strings.Contains(err.Error(), tc.refused) {
+					t.Fatalf("land = %+v, %v; want it refused saying %q", reply, err, tc.refused)
+				}
+			case tc.lfs:
+				if err != nil || len(reply.Conflicts)+len(reply.Applied)+len(reply.Merged) != 0 {
+					t.Fatalf("land = %+v, %v; want the pointer landed with nothing written", reply, err)
+				}
+			case err != nil:
+				t.Fatalf("land: %v; want the pointer text merged as text", err)
+			}
+			if got := f.read("work", "b.txt"); got != object {
+				t.Errorf("work b.txt = %q, want the object", got)
+			}
+		})
 	}
 }
 

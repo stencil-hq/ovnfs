@@ -109,13 +109,16 @@ func basedOn(private *git.Repo, old, branch string) error {
 // mergeInto merges the files of the commits l lands into target.into, whose
 // HEAD is old, taking the commits' version of each path: h's file when it
 // holds that version, the commit's blob where h holds what it started with
-// (l.inherited). A path the target still holds as old has takes that version,
-// one it holds as that version stays, one it changed otherwise merges as text
-// against old's, and anything else is a conflict; with any conflict, nothing
-// is written. A submodule's commit has no file to merge. The target's freeze
-// lock is held throughout, as a pull holds it, so its file calls wait.
+// (l.inherited), and for a Git LFS file there, h's file when it is the object
+// the commit's pointer names. A path the target still holds as old has takes
+// that version, one it holds as that version stays, one it changed otherwise
+// merges as text against old's, and anything else is a conflict; with any
+// conflict, nothing is written. A submodule's commit has no file to merge. The
+// target's freeze lock is held throughout, as a pull holds it, so its file
+// calls wait.
 func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target landTarget, l *landFiles, o mergeOptions) (reply api.ApplyReply, err error) {
 	t := target.into
+	var placed []string // the target's paths written
 	var changes []git.BranchChange
 	for _, c := range l.changed {
 		if (c.OldMode == 0 || c.OldMode == gitlinkMode) && (c.NewMode == 0 || c.NewMode == gitlinkMode) {
@@ -179,7 +182,14 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		}
 		id := snap.Snapshot.ID
 		defer func() {
-			if dropErr := r.Drop(context.WithoutCancel(ctx), api.DropArgs{Snapshot: id}); dropErr != nil && err == nil {
+			dropErr := r.Drop(context.WithoutCancel(ctx), api.DropArgs{Snapshot: id})
+			switch {
+			case dropErr == nil:
+			case len(placed) != 0:
+				// The merge is done; failing now would leave the target's
+				// files merged under a branch that did not move.
+				r.logf("land %s into %s: dropping snapshot %s: %v", h.meta.Name, t.meta.Name, id, dropErr)
+			case err == nil:
 				reply, err = api.ApplyReply{}, dropErr
 			}
 		}()
@@ -194,6 +204,19 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		}
 		if to, err = h.base.view.Store().Flatten(store.OID(snap.Snapshot.Tree)); err != nil {
 			return api.ApplyReply{}, coded(err)
+		}
+		// lfs reports a path git-lfs stores, as git checks h's HEAD out.
+		var attrs *git.Attributes
+		lfs := func(p string) (bool, error) {
+			if attrs == nil {
+				read, err := committed.Attributes([]string{"filter"}, git.AttributeOptions{Source: "HEAD"})
+				if err != nil {
+					return false, err
+				}
+				attrs = read
+			}
+			values, err := attrs.Check(p)
+			return err == nil && values[0] == "lfs", err
 		}
 		theirs = func(c git.BranchChange) (store.File, []byte, error) {
 			p := c.Path
@@ -212,7 +235,13 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			if err != nil {
 				return store.File{}, nil, err
 			}
-			if pointer, ok := git.ParseLFSPointer(data); ok {
+			pointer, ok := git.ParseLFSPointer(data)
+			if ok {
+				if ok, err = lfs(p); err != nil {
+					return store.File{}, nil, err
+				}
+			}
+			if ok {
 				// The live file is the object the pointer stands for when
 				// the inherited version is what was committed; any other
 				// object only git-lfs could write.
@@ -224,16 +253,15 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 					}
 				}
 				if sum := sha256.Sum256(object); object == nil || int64(len(object)) != pointer.Size || hex.EncodeToString(sum[:]) != pointer.OID {
-					return store.File{}, nil, failure("unsupported", "cannot land %s into checkout %s: it is a Git LFS file checkout %s holds as it started, not as committed; commit or revert it there", p, t.meta.Name, h.meta.Name)
+					return store.File{}, nil, failure("unsupported", "cannot land %s into checkout %s: it is a Git LFS file checkout %s holds as it started, not as committed", p, t.meta.Name, h.meta.Name)
 				}
-				return store.File{ID: blobID(object), Mode: live.Mode}, object, nil
+				return store.File{ID: blobID(object), Mode: c.NewMode}, object, nil
 			}
 			return store.File{ID: blobID(data), Mode: c.NewMode}, data, nil
 		}
 	}
 	s := sides{ours: "in checkout " + t.meta.Name, theirs: "in checkout " + h.meta.Name,
 		labels: git.Labels{Ours: "checkout " + t.meta.Name, Base: "base", Theirs: "checkout " + h.meta.Name}}
-	var placed []string
 	// pass merges every path, placing results unless dry.
 	pass := func(dry bool) (api.ApplyReply, error) {
 		reply := api.ApplyReply{Source: target.where, Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}}
