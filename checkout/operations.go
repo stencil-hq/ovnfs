@@ -1192,6 +1192,9 @@ func (r *Registry) Fork(ctx context.Context, args api.ForkArgs) (api.ForkReply, 
 		createErr = errors.Join(createErr, r.persistLocked())
 	} else {
 		childCheckout = r.checkoutLocked(created)
+		if created.base.view.Meta().Remote == nil {
+			warnings = append(warnings, landsInto(h.meta.Name, childCheckout))
+		}
 	}
 	r.mu.Unlock()
 	r.emit(Event{Name: "snapshotted", Payload: map[string]any{"snapshot": result}})
@@ -1206,6 +1209,17 @@ func (r *Registry) Fork(ctx context.Context, args api.ForkArgs) (api.ForkReply, 
 		return api.ForkReply{}, coded(createErr)
 	}
 	return api.ForkReply{Snapshot: result, Checkout: childCheckout, Warnings: append([]string{}, warnings...)}, nil
+}
+
+// landsInto tells a fork's caller where land and apply put its work: a fork
+// sits on its parent's capture, so they write into the folder the parent was
+// opened on and never into the parent; git brings the commits there instead.
+func landsInto(parent string, child api.Checkout) string {
+	if !child.Git {
+		return fmt.Sprintf("apply writes %s into %s, not into checkout %s", child.Name, child.Source, parent)
+	}
+	return fmt.Sprintf("land and apply write %s into %s, not into checkout %s; to bring its commits into %s, run `git fetch %s HEAD && git merge --ff-only FETCH_HEAD` there",
+		child.Name, child.Source, parent, parent, shellQuote(child.Path))
 }
 
 // upperState is what empty inspects of a checkout: its overlay, its upper

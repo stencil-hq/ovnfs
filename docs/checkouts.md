@@ -254,7 +254,12 @@ content-defined chunks. Copy-up and hashing still process the whole changed
 file. The metadata of a small snapshot (about 15 changed files) lives in the
 registry state instead of a manifest file of its own. `fork`
 snapshots a checkout and opens a second one on that snapshot; parent and child
-diverge. `new --from SNAP` opens a checkout on any snapshot, and
+diverge. The child sits on the parent's capture, so `land` and `apply` write it
+into the folder the parent was opened on, never into the parent, and `fork`
+(like `new` on a checkout's root) says so in a warning. To bring a fork's
+commits into its parent, run `git fetch FORK HEAD && git merge --ff-only
+FETCH_HEAD` inside the parent, with FORK the fork's path. `new --from SNAP`
+opens a checkout on any snapshot, and
 `new --base CHECKOUT` on what a live checkout started from (its capture, which
 `--base` also takes by the id `ls --json` shows), with the git state that
 checkout started from, however the folder and the checkout have changed since:

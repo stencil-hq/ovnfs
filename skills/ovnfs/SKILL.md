@@ -148,6 +148,11 @@ ovnfs drop s7                            # release a snapshot
 Snapshot IDs (`s7`) come from `ovnfs ls NAME`. Nothing rewrites a live
 checkout or folder in place.
 
+A fork, like `new` on a checkout's root, keeps its parent's SOURCE folder:
+`land` and `apply` write it there, not into the parent. To bring a fork's
+commits into its parent, run `git fetch FORK_PATH HEAD && git merge --ff-only
+FETCH_HEAD` inside the parent.
+
 ## Searching a checkout
 
 `ovnfs grep` and `ovnfs glob` run inside the daemon and read the checkout
