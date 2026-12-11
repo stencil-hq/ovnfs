@@ -68,7 +68,7 @@ func TestFetchCheckedOutBranch(t *testing.T) {
 		var changes []BranchChange
 		var err error
 		fetch(func() { commit, changes, err = r.FetchBranch(context.Background(), gitdir, "main", true) })
-		if err != nil || commit != want || len(changes) != 1 || changes[0] != (BranchChange{Path: "a.go", Status: "M"}) {
+		if err != nil || commit != want || len(changes) != 1 || changes[0].Path != "a.go" || changes[0].Status != "M" {
 			t.Fatalf("dry run = %s %+v %v", commit, changes, err)
 		}
 		if !bytes.Equal(before, indexBytes(t, r)) || testGit(t, r.Top, "rev-parse", "HEAD") != old {
