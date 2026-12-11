@@ -2,6 +2,8 @@ package checkout
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -67,24 +69,30 @@ func lockMerges(a, b *checkoutRecord) (release func()) {
 }
 
 // startedFrom returns the source leaves h started from: the snapshot it was
-// opened on (a fork's parent as it was), or its capture. What pulls from the
-// folder brought in since is not among them.
+// opened on (a fork's parent as it was), dropped too once it was hashed, or
+// its capture. What pulls from the folder brought in since is not among them.
 func (r *Registry) startedFrom(ctx context.Context, h *checkoutRecord) (map[string]store.File, error) {
+	tree := h.base.view.Meta().Tree
 	r.mu.RLock()
-	var s *snapRecord
-	if h.meta.Parent != nil {
-		s = r.snapshots[*h.meta.Parent]
+	var live *snapRecord
+	if parent := h.meta.Parent; parent != nil {
+		// A dropped snapshot stays in the lineage, its tree kept, while a
+		// checkout on it lives.
+		if live = r.snapshots[*parent]; live == nil {
+			if s := r.lineage[*parent]; s != nil && s.meta.Tree != nil {
+				tree = store.OID(*s.meta.Tree)
+			}
+		}
 	}
 	r.mu.RUnlock()
-	if s == nil {
-		leaves, err := h.base.view.Store().Flatten(h.base.view.Meta().Tree)
-		return leaves, coded(err)
+	if live != nil {
+		snap, err := r.waitHashed(ctx, live)
+		if err != nil {
+			return nil, err
+		}
+		tree = store.OID(snap.Snapshot.Tree)
 	}
-	snap, err := r.waitHashed(ctx, s)
-	if err != nil {
-		return nil, err
-	}
-	leaves, err := h.base.view.Store().Flatten(store.OID(snap.Snapshot.Tree))
+	leaves, err := h.base.view.Store().Flatten(tree)
 	return leaves, coded(err)
 }
 
@@ -151,18 +159,22 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 	}
 	if !l.replayed {
 		// h's files as they are now, which the uncommitted check found to be
-		// its commits' for these paths, but for those in l.inherited.
-		committed, err := git.OpenPrivate(r.gitdirPath(h.meta.dir()))
-		if err != nil {
+		// its commits' for these paths, but for those in l.inherited. Every
+		// error below is assigned, not declared, so the deferred Drop sees it.
+		var (
+			committed *git.Repo
+			blobs     *git.Objects
+			snap      api.SnapReply
+			to        map[string]store.File
+		)
+		if committed, err = git.OpenPrivate(r.gitdirPath(h.meta.dir())); err != nil {
 			return api.ApplyReply{}, coded(err)
 		}
-		blobs, err := committed.Objects()
-		if err != nil {
+		if blobs, err = committed.Objects(); err != nil {
 			return api.ApplyReply{}, coded(err)
 		}
 		defer blobs.Close()
-		snap, err := r.Snap(ctx, api.SnapArgs{Checkout: h.meta.Name, Label: "land"})
-		if err != nil {
+		if snap, err = r.Snap(ctx, api.SnapArgs{Checkout: h.meta.Name, Label: "land"}); err != nil {
 			return api.ApplyReply{}, err
 		}
 		id := snap.Snapshot.ID
@@ -180,8 +192,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		if snap, err = r.waitHashed(ctx, s); err != nil {
 			return api.ApplyReply{}, err
 		}
-		to, err := h.base.view.Store().Flatten(store.OID(snap.Snapshot.Tree))
-		if err != nil {
+		if to, err = h.base.view.Store().Flatten(store.OID(snap.Snapshot.Tree)); err != nil {
 			return api.ApplyReply{}, coded(err)
 		}
 		theirs = func(c git.BranchChange) (store.File, []byte, error) {
@@ -201,12 +212,23 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			if err != nil {
 				return store.File{}, nil, err
 			}
-			f := store.File{ID: blobID(data), Mode: c.NewMode}
-			if h.base.view.LFSLeaf(p, f.ID) {
-				// Only git could turn the pointer into the file it stands for.
-				return store.File{}, nil, failure("unsupported", "cannot land %s: it is a Git LFS file checkout %s changed after its commits", p, h.meta.Name)
+			if pointer, ok := git.ParseLFSPointer(data); ok {
+				// The live file is the object the pointer stands for when
+				// the inherited version is what was committed; any other
+				// object only git-lfs could write.
+				live := to[p]
+				var object []byte
+				if regular(live) {
+					if object, err = h.base.view.Content(p, live.ID); err != nil {
+						return store.File{}, nil, err
+					}
+				}
+				if sum := sha256.Sum256(object); object == nil || int64(len(object)) != pointer.Size || hex.EncodeToString(sum[:]) != pointer.OID {
+					return store.File{}, nil, failure("unsupported", "cannot land %s into checkout %s: it is a Git LFS file checkout %s holds as it started, not as committed; commit or revert it there", p, t.meta.Name, h.meta.Name)
+				}
+				return store.File{ID: blobID(object), Mode: live.Mode}, object, nil
 			}
-			return f, data, nil
+			return store.File{ID: blobID(data), Mode: c.NewMode}, data, nil
 		}
 	}
 	s := sides{ours: "in checkout " + t.meta.Name, theirs: "in checkout " + h.meta.Name,

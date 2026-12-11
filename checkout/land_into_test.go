@@ -2,7 +2,9 @@ package checkout
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -161,6 +163,21 @@ func TestLandIntoLeavesInheritedWork(t *testing.T) {
 		{name: "work committed since", rebase: true, a: "ONE\ntwo\nthree, in progress\n", prepare: func(f *landFixture) {
 			f.commit("work's", map[string]string{"c.txt": "work's c\n"})
 		}},
+		{name: "the fork's snapshot dropped", a: "ONE\ntwo\nthree, in progress\n", prepare: func(f *landFixture) {
+			for _, c := range f.ls().Checkouts {
+				if c.Name == "part" {
+					f.reg.mu.RLock()
+					s := f.reg.snapshots[c.Parent]
+					f.reg.mu.RUnlock()
+					if _, err := f.reg.waitHashed(context.Background(), s); err != nil {
+						f.t.Fatal(err)
+					}
+					if err := f.reg.Drop(context.Background(), api.DropArgs{Snapshot: c.Parent}); err != nil {
+						f.t.Fatal(err)
+					}
+				}
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLandFixture(t, "main")
@@ -186,6 +203,29 @@ func TestLandIntoLeavesInheritedWork(t *testing.T) {
 				t.Errorf("work wip.txt = %q", got)
 			}
 		})
+	}
+}
+
+// TestLandIntoInheritedLFSFile lands a fork that committed, as git-lfs stores
+// it, the file it inherited: the pointer stands for the file both checkouts
+// hold, so that file stays and the pointer text never reaches the target.
+func TestLandIntoInheritedLFSFile(t *testing.T) {
+	f := newLandFixture(t, "main")
+	object := "a large file, in progress\n"
+	sum := sha256.Sum256([]byte(object))
+	pointer := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%x\nsize %d\n", sum, len(object))
+	f.put("work", "b.txt", object)
+	if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
+		t.Fatal(err)
+	}
+	f.commitIn("part", t.TempDir(), "large file", map[string]string{"b.txt": pointer})
+	f.put("part", "b.txt", object)
+	reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
+	if err != nil || len(reply.Conflicts)+len(reply.Applied)+len(reply.Merged) != 0 {
+		t.Fatalf("land = %+v, %v; want the pointer landed with nothing written", reply, err)
+	}
+	if got := f.read("work", "b.txt"); got != object {
+		t.Errorf("work b.txt = %q, want the object", got)
 	}
 }
 
