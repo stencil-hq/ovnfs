@@ -221,6 +221,7 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 		config     []string // the folder repository's git config
 		nl         string   // the line ending of the checkouts' files
 		partNL     string   // the line ending of the a.txt part commits, when not nl
+		partAttrs  string   // a .gitattributes part commits
 		rebase     bool     // work commits since part forked, so part's commits replay
 		lf         bool     // git checks text out with LF line endings
 	}{
@@ -232,6 +233,7 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 		{name: "part's LF file into CRLF files", config: autocrlf, nl: "\r\n", partNL: "\n"},
 		{name: "part's CRLF file into LF files", config: autocrlf, nl: "\n", partNL: "\r\n"},
 		{name: "part's CRLF file under core.autocrlf=input", config: []string{"core.autocrlf", "input"}, nl: "\n", partNL: "\r\n", lf: true},
+		{name: "an eol attribute part commits", nl: "\n", partAttrs: crlf},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateGit(t)
@@ -266,7 +268,11 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 			}
 			f.put("work", "a.txt", lines("one\ntwo\nthree, work's\n"))
 			f.put("work", "b.txt", lines("b\n")) // set aside
-			want := f.commitIn("part", worktree(), "part", map[string]string{"a.txt": partLines("ONE\ntwo\nthree\n"), "b.txt": lines("B\n"), "new.txt": partLines("new\n")})
+			committing := map[string]string{"a.txt": partLines("ONE\ntwo\nthree\n"), "b.txt": lines("B\n"), "new.txt": partLines("new\n")}
+			if tc.partAttrs != "" {
+				committing[".gitattributes"] = tc.partAttrs
+			}
+			want := f.commitIn("part", worktree(), "part", committing)
 			f.put("part", "b.txt", lines("B\nmore\n")) // the rest left out, as git add -p does
 			if blob := f.git("part", "cat-file", "blob", "HEAD:a.txt"); strings.Contains(blob, "\r") {
 				t.Fatalf("part committed a.txt as %q; want LF line endings", blob)

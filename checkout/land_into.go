@@ -151,7 +151,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		return api.ApplyReply{}, coded(err)
 	}
 	defer blobs.Close()
-	worktree, err := checkoutEOLs(ctx, target.repo, committed, changes)
+	worktree, err := checkoutEOLs(ctx, target.repo, committed, l.commit, changes)
 	if err != nil {
 		return api.ApplyReply{}, coded(err)
 	}
@@ -217,11 +217,14 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			return api.ApplyReply{}, coded(err)
 		}
 		// pointers holds the inherited paths whose committed blob git's
-		// checkout of h's HEAD replaces by a Git LFS object, decided before
-		// the target's locks are taken.
+		// checkout of the commits replaces by a Git LFS object, in h or the
+		// target, decided before the target's locks are taken.
 		pointers := map[string]git.LFSPointer{}
 		var filter *git.LFSFilter
-		if filter, err = committed.LFSFilter(); err != nil {
+		if filter, err = committed.LFSFilter(); err == nil && filter == nil {
+			filter, err = target.repo.LFSFilter()
+		}
+		if err != nil {
 			return api.ApplyReply{}, coded(err)
 		}
 		var attrs *git.Attributes
@@ -239,7 +242,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 				continue
 			}
 			if attrs == nil {
-				if attrs, err = committed.Attributes([]string{"filter"}, git.AttributeOptions{Source: "HEAD"}); err != nil {
+				if attrs, err = committed.Attributes([]string{"filter"}, git.AttributeOptions{Source: l.commit}); err != nil {
 					return api.ApplyReply{}, coded(err)
 				}
 			}
@@ -253,6 +256,9 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		}
 		theirs = func(c git.BranchChange) (store.File, []byte, error) {
 			p := c.Path
+			if c.NewID == "" {
+				return store.File{}, nil, nil // the uncommitted check found h without it
+			}
 			if !l.inherited[p] {
 				f := to[p]
 				if f.ID == "" || f.Mode == store.ModeDir {
@@ -396,10 +402,10 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 
 // checkoutEOLs decides, for the regular files of changes, how git checks them
 // out in repo's work tree: by repo's configuration and the attributes of
-// committed's HEAD, the commits'. A path git would pass through a filter
-// either repository configures, an ident or an encoding is left out, as is
-// one only a submodule's commit or a symlink holds.
-func checkoutEOLs(ctx context.Context, repo, committed *git.Repo, changes []git.BranchChange) (map[string]eolOut, error) {
+// commit in committed. A path git would pass through a filter either
+// repository configures, an ident or an encoding is left out, as is one only
+// a submodule's commit or a symlink holds.
+func checkoutEOLs(ctx context.Context, repo, committed *git.Repo, commit string, changes []git.BranchChange) (map[string]eolOut, error) {
 	conv, err := repo.Conversion(ctx)
 	if err != nil {
 		return nil, err
@@ -418,7 +424,7 @@ func checkoutEOLs(ctx context.Context, repo, committed *git.Repo, changes []git.
 			continue
 		}
 		if attrs == nil {
-			if attrs, err = committed.Attributes(conversionAttrs, git.AttributeOptions{Source: "HEAD"}); err != nil {
+			if attrs, err = committed.Attributes(conversionAttrs, git.AttributeOptions{Source: commit}); err != nil {
 				return nil, err
 			}
 		}
