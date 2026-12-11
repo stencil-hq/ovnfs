@@ -12,7 +12,8 @@ type Conversion struct {
 	AutoCRLF bool // core.autocrlf is true or input: unattributed text gets end-of-line conversion
 	// TextCRLF reports that git checks text out with CRLF line endings where
 	// no eol attribute decides (convert.c's text_eol_is_crlf): core.autocrlf
-	// is true, or it is not input and core.eol is crlf, or native on Windows.
+	// is true, or it is not input and core.eol is crlf, or on Windows unset or
+	// native.
 	TextCRLF bool
 	Filters  map[string]bool // filter drivers with a clean, smudge or process command
 }

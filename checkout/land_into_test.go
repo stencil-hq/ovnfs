@@ -210,23 +210,34 @@ func TestLandIntoLeavesInheritedWork(t *testing.T) {
 // CRLF line endings: the base merges in that form, so edits of different lines
 // on both sides merge, and the part of an inherited edit the fork committed
 // lands as git checks it out, not as its blob, also when replayed with
-// --rebase. Files the checkouts hold with LF line endings merge and land so.
+// --rebase. Files work holds with LF line endings merge and land so, whatever
+// line endings part's files have.
 func TestLandIntoCRLFCheckout(t *testing.T) {
+	const crlf = "*.txt text eol=crlf\n"
+	autocrlf := []string{"core.autocrlf", "true"}
 	for _, tc := range []struct {
 		name       string
 		attributes string   // the folder's .gitattributes
 		config     []string // the folder repository's git config
 		nl         string   // the line ending of the checkouts' files
+		partNL     string   // the line ending of the a.txt part commits, when not nl
 		rebase     bool     // work commits since part forked, so part's commits replay
 	}{
-		{name: "eol attribute", attributes: "*.txt text eol=crlf\n", nl: "\r\n"},
-		{name: "core.autocrlf", config: []string{"core.autocrlf", "true"}, nl: "\r\n"},
-		{name: "core.autocrlf, rebased", config: []string{"core.autocrlf", "true"}, nl: "\r\n", rebase: true},
-		{name: "LF files under core.autocrlf", config: []string{"core.autocrlf", "true"}, nl: "\n"},
+		{name: "eol attribute", attributes: crlf, nl: "\r\n"},
+		{name: "core.autocrlf", config: autocrlf, nl: "\r\n"},
+		{name: "core.autocrlf, rebased", config: autocrlf, nl: "\r\n", rebase: true},
+		{name: "LF files under core.autocrlf", config: autocrlf, nl: "\n"},
+		{name: "LF files under an eol attribute, rebased", attributes: crlf, nl: "\n", rebase: true},
+		{name: "part's LF file into CRLF files", config: autocrlf, nl: "\r\n", partNL: "\n"},
+		{name: "part's CRLF file into LF files", config: autocrlf, nl: "\n", partNL: "\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateGit(t)
 			lines := func(s string) string { return strings.ReplaceAll(s, "\n", tc.nl) }
+			partLines := lines
+			if tc.partNL != "" {
+				partLines = func(s string) string { return strings.ReplaceAll(s, "\n", tc.partNL) }
+			}
 			f := &landFixture{fixture: newFixture(t), work: t.TempDir()}
 			// a.txt and b.txt as git checks them out, or as a tool wrote them.
 			f.dir = folder(t, map[string]string{".gitattributes": tc.attributes, "a.txt": lines("one\ntwo\nthree\n"), "b.txt": lines("b\n")})
@@ -253,7 +264,7 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 			}
 			f.put("work", "a.txt", lines("one\ntwo\nthree, work's\n"))
 			f.put("work", "b.txt", lines("b\n")) // set aside
-			want := f.commitIn("part", worktree(), "part", map[string]string{"a.txt": lines("ONE\ntwo\nthree\n"), "b.txt": lines("B\n")})
+			want := f.commitIn("part", worktree(), "part", map[string]string{"a.txt": partLines("ONE\ntwo\nthree\n"), "b.txt": lines("B\n")})
 			f.put("part", "b.txt", lines("B\nmore\n")) // the rest left out, as git add -p does
 			if blob := f.git("part", "cat-file", "blob", "HEAD:a.txt"); strings.Contains(blob, "\r") {
 				t.Fatalf("part committed a.txt as %q; want LF line endings", blob)

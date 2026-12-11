@@ -35,6 +35,7 @@ type landFiles struct {
 	// land takes their committed version instead of the live one.
 	started   map[string]store.File
 	inherited map[string]bool
+	commits   string // for a land into a checkout, the git directory holding the commits
 }
 
 func (l *landFiles) includes(p string) bool { return l.paths[p] }

@@ -226,6 +226,7 @@ func (r *Registry) land(ctx context.Context, h *checkoutRecord, args api.LandArg
 	if target.into == nil {
 		files, err = r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, land: &plan, changes: changes})
 	} else {
+		plan.commits = gitdir
 		files, err = r.mergeInto(ctx, h, target, &plan, mergeOptions{dryRun: args.DryRun, changes: changes})
 	}
 	if err != nil {
