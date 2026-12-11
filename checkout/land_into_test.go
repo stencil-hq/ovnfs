@@ -206,6 +206,63 @@ func TestLandIntoLeavesInheritedWork(t *testing.T) {
 	}
 }
 
+// TestLandIntoCRLFCheckout lands into a checkout git checks text out of with
+// CRLF line endings: the base merges in that form, so edits of different lines
+// on both sides merge, and the part of an inherited edit the fork committed
+// lands as git checks it out, not as its blob.
+func TestLandIntoCRLFCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		attributes string   // the folder's .gitattributes
+		config     []string // the folder repository's git config
+	}{
+		{name: "eol attribute", attributes: "*.txt text eol=crlf\n"},
+		{name: "core.autocrlf", config: []string{"core.autocrlf", "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateGit(t)
+			f := &landFixture{fixture: newFixture(t), work: t.TempDir()}
+			// a.txt and b.txt as git checks them out.
+			f.dir = folder(t, map[string]string{".gitattributes": tc.attributes, "a.txt": "one\r\ntwo\r\nthree\r\n", "b.txt": "b\r\n"})
+			gitRun(t, f.dir, "init", "-q", "-b", "main")
+			if tc.config != nil {
+				gitRun(t, f.dir, append([]string{"config"}, tc.config...)...)
+			}
+			gitRun(t, f.dir, "add", "--all")
+			gitRun(t, f.dir, "commit", "-qm", "initial")
+			if _, err := f.reg.New(context.Background(), api.NewArgs{Dir: f.dir, Name: "work"}); err != nil {
+				t.Fatal(err)
+			}
+			f.put("work", "b.txt", "B\r\nmore\r\n") // part's to inherit
+			if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
+				t.Fatal(err)
+			}
+			f.put("work", "a.txt", "one\r\ntwo\r\nthree, work's\r\n")
+			f.put("work", "b.txt", "b\r\n") // set aside
+			work := t.TempDir()
+			write(t, filepath.Join(work, ".gitattributes"), tc.attributes)
+			want := f.commitIn("part", work, "part", map[string]string{"a.txt": "ONE\r\ntwo\r\nthree\r\n", "b.txt": "B\r\n"})
+			f.put("part", "b.txt", "B\r\nmore\r\n") // the rest left out, as git add -p does
+			if blob := f.git("part", "cat-file", "blob", "HEAD:a.txt"); strings.Contains(blob, "\r") {
+				t.Fatalf("part committed a.txt as %q; want LF line endings", blob)
+			}
+
+			reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
+			if err != nil || reply.Refused {
+				t.Fatalf("land = %+v, %v; want the edits merged", reply, err)
+			}
+			if got := f.git("work", "rev-parse", "HEAD"); got != want {
+				t.Errorf("work's HEAD = %s; want part's commit %s", got, want)
+			}
+			for p, data := range map[string]string{"a.txt": "ONE\r\ntwo\r\nthree, work's\r\n", "b.txt": "B\r\n"} {
+				if got := f.read("work", p); got != data {
+					t.Errorf("work's %s = %q; want %q", p, got, data)
+				}
+			}
+		})
+	}
+}
+
 // TestLandIntoInheritedLFSFile lands a fork that committed, as git-lfs stores
 // it, a file it holds as it inherited it. When the pointer names that file,
 // the file stays and the pointer text never reaches the target; a pointer

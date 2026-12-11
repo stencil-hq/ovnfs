@@ -114,9 +114,11 @@ func basedOn(private *git.Repo, old, branch string) error {
 // and attributes decide which files those are, as for a capture. A path the
 // target still holds as old has takes that version, one it holds as that
 // version stays, one it changed otherwise merges as text against old's, and
-// anything else is a conflict; with any conflict, nothing is written. A
-// submodule's commit has no file to merge. The target's freeze lock is held
-// throughout, as a pull holds it, so its file calls wait.
+// anything else is a conflict; with any conflict, nothing is written. Where
+// git checks a path out with CRLF line endings in the target, old's version
+// and a commit's blob merge and land in that form. A submodule's commit has
+// no file to merge. The target's freeze lock is held throughout, as a pull
+// holds it, so its file calls wait.
 func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target landTarget, l *landFiles, o mergeOptions) (reply api.ApplyReply, err error) {
 	t := target.into
 	var placed []string // the target's paths written
@@ -137,6 +139,10 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		return api.ApplyReply{}, coded(err)
 	}
 	defer objects.Close()
+	worktree, err := checkoutEOLs(ctx, target.repo, changes)
+	if err != nil {
+		return api.ApplyReply{}, coded(err)
+	}
 	// base is p's leaf at old, from the commits' tree diff; a submodule's is none.
 	base := func(c git.BranchChange) (store.File, error) {
 		if c.OldID == "" || c.OldMode == gitlinkMode {
@@ -218,7 +224,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		var attrs *git.Attributes
 		for _, c := range changes {
 			p := c.Path
-			if filter == nil || !l.inherited[p] || c.NewID == "" || (c.NewMode != store.ModeFile && c.NewMode != store.ModeExec) || !filter.Smudges(p) {
+			if filter == nil || !l.inherited[p] || c.NewID == "" || !regularMode(c.NewMode) || !filter.Smudges(p) {
 				continue
 			}
 			var data []byte
@@ -275,6 +281,9 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 				}
 				return store.File{ID: blobID(object), Mode: c.NewMode}, object, nil
 			}
+			if o, ok := worktree[p]; ok {
+				data = o.worktree(data)
+			}
 			return store.File{ID: blobID(data), Mode: c.NewMode}, data, nil
 		}
 	}
@@ -314,7 +323,21 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 					b = ours
 				}
 			}
-			read := func(store.File) ([]byte, error) { return objects.Blob(c.OldID) }
+			var baseData []byte // old's version as the target's work tree holds it
+			if o, ok := worktree[p]; ok && b != ours && regular(b) {
+				blob, err := objects.Blob(c.OldID)
+				if err != nil {
+					return fail(err)
+				}
+				baseData = o.worktree(blob)
+				b.ID = blobID(baseData)
+			}
+			read := func(store.File) ([]byte, error) {
+				if baseData != nil {
+					return baseData, nil
+				}
+				return objects.Blob(c.OldID)
+			}
 			result, reason, out, before, err := mergeOverlay(t, p, b, f, data, read, s)
 			if err != nil {
 				return fail(err)
@@ -356,6 +379,42 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		r.invalidate(t.meta.Name, placed, nil)
 	}
 	return reply, err
+}
+
+// checkoutEOLs lists the paths of changes git checks out with CRLF line
+// endings in repo's work tree, as HEAD's attributes and repo's configuration
+// decide. A path git converts in a way only git can (a filter, ident or an
+// encoding) is left out, as is one only a submodule's commit holds.
+func checkoutEOLs(ctx context.Context, repo *git.Repo, changes []git.BranchChange) (map[string]eolOut, error) {
+	conv, err := repo.Conversion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var attrs *git.Attributes
+	out := map[string]eolOut{}
+	for _, c := range changes {
+		if !regularMode(c.OldMode) && !regularMode(c.NewMode) {
+			continue
+		}
+		if attrs == nil {
+			if attrs, err = repo.Attributes(conversionAttrs, git.AttributeOptions{Source: "HEAD"}); err != nil {
+				return nil, err
+			}
+		}
+		values, err := attrs.Check(c.Path)
+		if err != nil {
+			return nil, err
+		}
+		if o, ok := checkoutEOL(values, conv); ok && o.crlf {
+			out[c.Path] = o
+		}
+	}
+	return out, nil
+}
+
+// regularMode reports a git tree mode of a regular file.
+func regularMode(mode uint32) bool {
+	return mode == store.ModeFile || mode == store.ModeExec
 }
 
 // gitlinkMode is the git mode of a submodule's commit in a tree.

@@ -22,6 +22,10 @@ const (
 	eolAuto                  // as eolText when the content is text and the index blob holds no CRLF
 )
 
+// conversionAttrs are the gitattributes git's conversion reads, in the order
+// cleanAction and checkoutEOL take their values.
+var conversionAttrs = []string{"text", "eol", "crlf", "filter", "ident", "working-tree-encoding"}
+
 // cleanAction decides a path's conversion from its text, eol, crlf, filter, ident
 // and working-tree-encoding attributes as git does when it stores the path. It
 // reports false for a conversion only git can perform: a filter driver with a
@@ -46,6 +50,67 @@ func cleanAction(values []string, c git.Conversion) (eolAction, bool) {
 		}
 	}
 	return action, true
+}
+
+// eolOut is what git's checkout does to a blob's line endings (convert.c's
+// output_eol and will_convert_lf_to_crlf).
+type eolOut struct {
+	crlf bool // each LF without a CR before it is written as CRLF
+	auto bool // only in text holding no CR, as git tells text from binary
+}
+
+// checkoutEOL decides a path's eolOut from the values of conversionAttrs as
+// git does when it checks the path out. It reports false for a conversion
+// only git can perform: a filter driver with a command, ident, or a
+// working-tree encoding.
+func checkoutEOL(values []string, c git.Conversion) (eolOut, bool) {
+	text, eol, crlf, filter, ident, encoding := values[0], values[1], values[2], values[3], values[4], values[5]
+	if c.Filters[filter] || ident == git.AttrSet || isAttrValue(encoding) {
+		return eolOut{}, false
+	}
+	action := text
+	if _, decided := crlfAttr(text); !decided {
+		action = crlf
+	}
+	switch {
+	case action == git.AttrUnset:
+		return eolOut{}, true
+	case eol == "lf":
+		return eolOut{}, true
+	case eol == "crlf":
+		return eolOut{crlf: true, auto: action == "auto"}, true
+	case action == "input":
+		return eolOut{}, true
+	case action == git.AttrSet || action == "auto":
+		return eolOut{crlf: c.TextCRLF, auto: action == "auto"}, true
+	case c.AutoCRLF:
+		return eolOut{crlf: c.TextCRLF, auto: true}, true
+	}
+	return eolOut{}, true
+}
+
+// worktree returns data as git's checkout writes it (crlf_to_worktree).
+func (o eolOut) worktree(data []byte) []byte {
+	if !o.crlf {
+		return data
+	}
+	lonelf := bytes.Count(data, []byte{'\n'}) - bytes.Count(data, []byte("\r\n"))
+	if lonelf == 0 {
+		return data
+	}
+	if o.auto {
+		if s := statsOf(data); s.loneCR > 0 || s.crlf > 0 || s.binary() {
+			return data
+		}
+	}
+	out := make([]byte, 0, len(data)+lonelf)
+	for i, b := range data {
+		if b == '\n' && (i == 0 || data[i-1] != '\r') {
+			out = append(out, '\r')
+		}
+		out = append(out, b)
+	}
+	return out
 }
 
 // crlfAttr reads a text or crlf attribute; false when it leaves the decision open.
@@ -146,7 +211,7 @@ func newEOLConverter(ctx context.Context, view *base.Base, paths []string) (*eol
 			c.indexAt = rr.Index
 		}
 	}
-	attrs, err := repo.Attributes([]string{"text", "eol", "crlf", "filter", "ident", "working-tree-encoding"}, git.AttributeOptions{})
+	attrs, err := repo.Attributes(conversionAttrs, git.AttributeOptions{})
 	if err != nil {
 		return nil, err
 	}

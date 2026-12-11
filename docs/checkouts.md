@@ -549,7 +549,9 @@ can create or fast-forward a branch that is not checked out, touching no file.
 checkout OTHER instead of the folder's: a part of a larger change, forked from
 the checkout that holds it, goes back onto that checkout's branch. OTHER's
 branch fast-forwards to CHECKOUT's HEAD, its index follows, and the files those
-commits change merge into OTHER against its HEAD. A file OTHER left alone takes
+commits change merge into OTHER against its HEAD, with the line endings git
+checks them out with there (`core.autocrlf`, `core.eol`, and the `text` and
+`eol` attributes of OTHER's HEAD). A file OTHER left alone takes
 CHECKOUT's version, OTHER's uncommitted edits stay on top, and a file the
 commits leave as OTHER holds it, such as an edit a fork inherited and
 committed unchanged, is no conflict. A submodule's new commit stays for
