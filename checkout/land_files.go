@@ -29,6 +29,9 @@ type landFiles struct {
 	replayed            bool
 	worktree            string
 	live                map[string]store.File // the checkout's source leaves Registry.uncommitted compared
+	// held, for a land into another checkout, is that checkout's source leaves:
+	// a version it holds is not the landing checkout's own change.
+	held map[string]store.File
 }
 
 func (l *landFiles) includes(p string) bool { return l.paths[p] }
@@ -74,7 +77,9 @@ func (l *landFiles) plan(h *checkoutRecord, from, to map[string]store.File, base
 // left the others. A replay lists every difference as left; otherwise two are
 // not the checkout's own: off the commits' paths, a version the folder already
 // holds, and on them, a pull's merge of the folder's edits, which land carries
-// back to the folder uncommitted.
+// back to the folder uncommitted. Into another checkout (l.held), a version
+// that checkout holds is not the checkout's own anywhere, and a pull's merge
+// is: it would carry the folder's edits there.
 func (r *Registry) uncommitted(h *checkoutRecord, l *landFiles) (landed, left []string, err error) {
 	live, err := r.liveTree(h)
 	if err != nil {
@@ -93,6 +98,10 @@ func (r *Registry) uncommitted(h *checkoutRecord, l *landFiles) (landed, left []
 	own := func(p string, f store.File) bool {
 		switch {
 		case l.replayed:
+			return true
+		case l.held != nil && f == l.held[p]:
+			return false
+		case l.held != nil && l.includes(p):
 			return true
 		case l.includes(p):
 			_, pulled := bases.pulled[p]
@@ -228,19 +237,11 @@ func (l *landFiles) readTheirs(p string, id store.OID) ([]byte, error) {
 // gitLeaves projects the regular and symlink entries Git tracks onto the
 // merge's file representation; Git links have no file payload to merge.
 func gitLeaves(ctx context.Context, repo *git.Repo, rev string) (map[string]store.File, error) {
-	files, _, err := gitTree(ctx, repo, rev)
-	return files, err
-}
-
-// gitTree is gitLeaves with each leaf's git object ID, which differs from the
-// leaf's ID in a repository of another object format.
-func gitTree(ctx context.Context, repo *git.Repo, rev string) (map[string]store.File, map[string]string, error) {
 	entries, err := repo.LsTree(ctx, rev)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	files := make(map[string]store.File, len(entries))
-	oids := make(map[string]string, len(entries))
 	var objects *git.Objects
 	for _, e := range entries {
 		if e.Type != "blob" {
@@ -251,18 +252,17 @@ func gitTree(ctx context.Context, repo *git.Repo, rev string) (map[string]store.
 			if objects == nil {
 				objects, err = repo.Objects()
 				if err != nil {
-					return nil, nil, err
+					return nil, err
 				}
 				defer objects.Close()
 			}
 			data, err := objects.Blob(e.OID)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			id = blobID(data)
 		}
 		files[e.Path] = store.File{ID: id, Mode: e.Mode}
-		oids[e.Path] = e.OID
 	}
-	return files, oids, nil
+	return files, nil
 }

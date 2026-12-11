@@ -17,7 +17,7 @@ import (
 // to b.txt when "part" is forked from it.
 func newIntoFixture(t *testing.T) *landFixture {
 	t.Helper()
-	f := newLandFixture(t, "main")
+	f := newLandFixture(t, "")
 	f.put("work", "b.txt", "work's b\n")
 	if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
 		t.Fatal(err)
@@ -93,8 +93,14 @@ func TestLandIntoRefuses(t *testing.T) {
 		{name: "overlapping edit", refused: true, prepare: func(f *landFixture) {
 			f.put("work", "a.txt", "work's\ntwo\nthree\n")
 		}},
-		{name: "markers", markers: true, prepare: func(f *landFixture) {
+		{name: "markers", markers: true, message: "--markers cannot be combined with --into", prepare: func(f *landFixture) {
 			f.put("work", "a.txt", "work's\ntwo\nthree\n")
+		}},
+		{name: "pulled from the folder", message: "uncommitted changes in a.txt on top of the commits", prepare: func(f *landFixture) {
+			write(f.t, filepath.Join(f.dir, "a.txt"), "one\ntwo\nthree, the folder's\n")
+			if _, err := f.reg.PullFolder(context.Background(), api.PullArgs{Checkout: "part"}); err != nil {
+				f.t.Fatal(err)
+			}
 		}},
 		{name: "branch moved", message: "land part --into work --rebase", prepare: func(f *landFixture) {
 			f.commit("work's", map[string]string{"c.txt": "work's c\n"})
@@ -122,14 +128,6 @@ func TestLandIntoRefuses(t *testing.T) {
 				if err != nil || !reply.Refused || len(reply.Conflicts) != 1 || reply.Conflicts[0].Path != "a.txt" || reply.Commit != reply.Old {
 					t.Fatalf("land = %+v, %v; want it refused over a.txt", reply, err)
 				}
-			case tc.markers:
-				if err != nil || reply.Refused || len(reply.Conflicts) != 1 || !reply.Conflicts[0].Markers || reply.Commit != reply.Old {
-					t.Fatalf("land = %+v, %v; want markers in a.txt", reply, err)
-				}
-				if got := f.read("work", "a.txt"); !hasMarkers([]byte(got)) {
-					t.Fatalf("work a.txt = %q, want conflict markers", got)
-				}
-				a = f.read("work", "a.txt")
 			default:
 				if coded, ok := errors.AsType[*Error](err); !ok || !strings.Contains(coded.Message, tc.message) {
 					t.Fatalf("land = %+v, %v; want an error saying %q", reply, err, tc.message)
@@ -142,6 +140,80 @@ func TestLandIntoRefuses(t *testing.T) {
 				t.Errorf("work a.txt = %q, was %q", got, a)
 			}
 		})
+	}
+}
+
+// TestLandIntoLeavesInheritedWork lands a fork that committed part of the work
+// in progress it inherited, staged line by line, and left the rest: what the
+// checkout it came from still holds is not the fork's to commit, so the land
+// needs no --skip-dirty and that work stays uncommitted there.
+func TestLandIntoLeavesInheritedWork(t *testing.T) {
+	f := newLandFixture(t, "main")
+	f.put("work", "a.txt", "ONE\ntwo\nthree, in progress\n")
+	f.put("work", "wip.txt", "in progress\n")
+	if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
+		t.Fatal(err)
+	}
+	want := f.commitIn("part", t.TempDir(), "line one", map[string]string{"a.txt": "ONE\ntwo\nthree\n"})
+	f.put("part", "a.txt", "ONE\ntwo\nthree, in progress\n")
+	reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
+	if err != nil || reply.Commit != want || reply.Left != 0 || len(reply.Conflicts) != 0 {
+		t.Fatalf("land = %+v, %v; want part's commit landed", reply, err)
+	}
+	if got := f.git("work", "show", "HEAD:a.txt"); got != "ONE\ntwo\nthree" {
+		t.Errorf("work's HEAD a.txt = %q", got)
+	}
+	for p, want := range map[string]string{"a.txt": "ONE\ntwo\nthree, in progress\n", "wip.txt": "in progress\n"} {
+		if got := f.read("work", p); got != want {
+			t.Errorf("work %s = %q, want %q", p, got, want)
+		}
+	}
+}
+
+// TestLandIntoOtherRepository refuses a checkout of another repository, whose
+// history a replay would otherwise graft onto the target's branch.
+func TestLandIntoOtherRepository(t *testing.T) {
+	f := newIntoFixture(t)
+	dir := folder(t, map[string]string{"x.txt": "x\n"})
+	gitRun(t, dir, "init", "-q", "-b", "main")
+	gitRun(t, dir, "add", "--all")
+	gitRun(t, dir, "commit", "-qm", "other")
+	if _, err := f.reg.New(context.Background(), api.NewArgs{Dir: dir, Name: "alien", Rev: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	f.commitIn("alien", t.TempDir(), "alien", map[string]string{"x.txt": "X\n"})
+	head := f.git("work", "rev-parse", "HEAD")
+	_, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "alien", Into: "work", Rebase: true})
+	if err == nil || !strings.Contains(err.Error(), "different repositories") {
+		t.Fatalf("land alien into work: %v; want it refused", err)
+	}
+	if got := f.git("work", "rev-parse", "HEAD"); got != head || f.read("work", "x.txt") != "<absent>" {
+		t.Errorf("work moved to %s or took x.txt", got)
+	}
+}
+
+// TestLandIntoSubmoduleCommit lands a commit that moves a submodule: its
+// commit has no file to merge, so the branch moves with nothing written.
+func TestLandIntoSubmoduleCommit(t *testing.T) {
+	app := submoduleRepo(t)
+	f := &landFixture{fixture: newFixture(t), work: t.TempDir(), dir: app}
+	f.old = gitRun(t, app, "rev-parse", "HEAD")
+	ctx := context.Background()
+	if _, err := f.reg.New(ctx, api.NewArgs{Dir: app, Name: "work", Rev: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reg.Fork(ctx, api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
+		t.Fatal(err)
+	}
+	f.git("part", "update-index", "--cacheinfo", "160000,"+f.old+",vendor/sub")
+	gitRun(t, f.work, "--git-dir", f.gitdir("part"), "--work-tree", f.work, "commit", "-qm", "bump")
+	want := f.git("part", "rev-parse", "HEAD")
+	reply, err := f.reg.Land(ctx, api.LandArgs{Checkout: "part", Into: "work"})
+	if err != nil || reply.Commit != want || len(reply.Conflicts)+len(reply.Applied)+len(reply.Merged) != 0 {
+		t.Fatalf("land = %+v, %v; want the bump landed with no file merged", reply, err)
+	}
+	if got := f.git("work", "rev-parse", "HEAD:vendor/sub"); got != f.old {
+		t.Errorf("work's vendor/sub = %s, want %s", got, f.old)
 	}
 }
 

@@ -361,11 +361,13 @@ type LandArgs struct {
 	// which land would merge along, and a replay's are still refused.
 	SkipDirty bool        `json:"skip_dirty,omitempty"`
 	Touch     *TouchRoute `json:"touch,omitempty"`
-	// Into names another local checkout to land on instead of the folder: the
-	// branch checked out in its private git directory fast-forwards, and the
-	// files merge into it against its HEAD, so its uncommitted edits stay, the
-	// ones the commits already hold included. Source in the reply is its path.
-	// The folder and the checkout's stale mark are left alone.
+	// Into names another local checkout of the same repository to land on
+	// instead of the folder: the branch checked out in its private git
+	// directory fast-forwards, and the files merge into it against its HEAD,
+	// so its uncommitted edits stay. A version of a path it holds is not the
+	// checkout's own uncommitted change. Markers cannot be combined with it.
+	// Source in the reply is its path; the folder and the checkout's stale
+	// mark are left alone.
 	Into string `json:"into,omitempty"`
 }
 

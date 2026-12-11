@@ -713,6 +713,12 @@ func (cmd *landCmd) Run(c *cli) error {
 				plural(len(r.Conflicts), "file conflicts", "files conflict"), r.Source)
 			return exitCode(1)
 		}
+		if a.Into != "" {
+			fmt.Fprintf(stderr, "%s: %s with uncommitted changes in %s; run `%s` there, then `%s`, then `%s` there, which writes the conflict markers\n",
+				paint(stderr, styleYellow, "nothing landed"), plural(len(r.Conflicts), "file conflicts", "files conflict"), r.Source,
+				paint(stderr, styleAccent, "git stash -u"), again, paint(stderr, styleAccent, "git stash pop"))
+			return exitCode(1)
+		}
 		line := fmt.Sprintf("%s: %s with uncommitted changes in %s; `%s` writes conflict markers there to resolve, then `%s`",
 			paint(stderr, styleYellow, "nothing landed"), plural(len(r.Conflicts), "file conflicts", "files conflict"), r.Source,
 			paint(stderr, styleAccent, command+" --markers"), again)

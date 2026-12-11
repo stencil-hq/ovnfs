@@ -87,6 +87,10 @@ var ErrBranchDryRun = errors.New("--branch has no dry run")
 // BranchChange describes an index entry advanced with the checked-out branch.
 type BranchChange struct {
 	Path, Status string
+	// OldMode and NewMode are the path's git modes before and after, 0 where
+	// it is absent; OldID is its object before, "" where it is absent.
+	OldMode, NewMode uint32
+	OldID            string
 }
 
 // branchUpdate is one path the branch's tree diff changes; a side where the
@@ -209,7 +213,11 @@ func (r *Repo) fetchBranch(ctx context.Context, gitdir, branch, before, want str
 	}
 	updates := make([]branchUpdate, len(diff))
 	for i, c := range diff {
-		updates[i] = branchUpdate{Path: c.Path, Status: string(c.Status), old: c.Old, next: c.New}
+		change := BranchChange{Path: c.Path, Status: string(c.Status), OldMode: uint32(c.Old.Mode), NewMode: uint32(c.New.Mode)}
+		if c.Old.Mode != 0 {
+			change.OldID = c.Old.ID.String()
+		}
+		updates[i] = branchUpdate{BranchChange: change, old: c.Old, next: c.New}
 	}
 	objects, err := r.repo.OpenObjects()
 	if err != nil {

@@ -27,15 +27,22 @@ func (r *Registry) landInto(ctx context.Context, h *checkoutRecord, args api.Lan
 	if err != nil {
 		return api.LandReply{}, err
 	}
-	switch remote := t.base.view.Meta().Remote; {
-	case !h.meta.Git:
-		return api.LandReply{}, failure("invalid", "checkout %s has no git directory, so no commits to land", name)
+	from, onto := localRepo(h.base), localRepo(t.base)
+	switch remote, targetRemote := h.base.view.Meta().Remote, t.base.view.Meta().Remote; {
 	case remote != nil:
-		return api.LandReply{}, failure("invalid", "checkout %s is attached from %s; land into a checkout on this machine", t.meta.Name, remote.Source)
-	case !t.meta.Git:
+		return api.LandReply{}, failure("invalid", "checkout %s is attached from %s; land it on that machine", name, remote.Source)
+	case !h.meta.Git || from == nil:
+		return api.LandReply{}, failure("invalid", "checkout %s has no git directory, so no commits to land", name)
+	case targetRemote != nil:
+		return api.LandReply{}, failure("invalid", "checkout %s is attached from %s; land into a checkout on this machine", t.meta.Name, targetRemote.Source)
+	case !t.meta.Git || onto == nil:
 		return api.LandReply{}, failure("invalid", "checkout %s has no git directory, so no branch to land on", t.meta.Name)
-	case args.Rebase && args.Markers:
-		return api.LandReply{}, failure("invalid", "--rebase cannot be combined with --markers")
+	case from.CommonDir != onto.CommonDir:
+		return api.LandReply{}, failure("invalid", "checkouts %s and %s are of different repositories (%s and %s)", name, t.meta.Name, from.Top, onto.Top)
+	case args.Markers:
+		// Nothing would record what the markers were merged from, so landing
+		// again would conflict with the resolution; git keeps that record.
+		return api.LandReply{}, failure("invalid", "--markers cannot be combined with --into; on a conflict, run `git stash -u` in checkout %s, land again, then `git stash pop` there", t.meta.Name)
 	}
 	defer lockMerges(h, t)()
 	repo, err := git.OpenPrivate(r.gitdirPath(t.meta.dir()))
@@ -72,26 +79,43 @@ func basedOn(private *git.Repo, old, branch string) error {
 // mergeInto merges the files of the commits l lands into target.into, whose
 // HEAD is old. A path the target still holds as old has takes h's version, one
 // it holds as h has stays, one it changed otherwise merges as text against
-// old's, and anything else is a conflict. The target's freeze lock is held
-// throughout, as a pull holds it, so its file calls wait for the merge.
-func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target landTarget, old string, l *landFiles, o mergeOptions) (api.ApplyReply, error) {
+// old's, and anything else is a conflict; with any conflict, nothing is
+// written. A submodule's commit has no file to merge. The target's freeze lock
+// is held throughout, as a pull holds it, so its file calls wait for the merge.
+func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target landTarget, l *landFiles, o mergeOptions) (reply api.ApplyReply, err error) {
 	t := target.into
+	var changes []git.BranchChange
 	for _, c := range l.changed {
+		if c.OldMode == gitlinkMode || c.NewMode == gitlinkMode {
+			continue
+		}
 		for q := c.Path; q != "."; q = path.Dir(q) {
 			if class, known := h.base.view.Class(q); known && class != rules.Source {
 				return api.ApplyReply{}, failure("unsupported", "cannot land a commit touching %s into checkout %s: %s is %s in checkout %s", c.Path, t.meta.Name, q, class, h.meta.Name)
 			}
 		}
-	}
-	base, oids, err := gitTree(ctx, target.repo, old)
-	if err != nil {
-		return api.ApplyReply{}, coded(err)
+		changes = append(changes, c)
 	}
 	objects, err := target.repo.Objects()
 	if err != nil {
 		return api.ApplyReply{}, coded(err)
 	}
 	defer objects.Close()
+	// base is p's leaf at old, from the commits' tree diff.
+	base := func(c git.BranchChange) (store.File, error) {
+		if c.OldID == "" {
+			return store.File{}, nil
+		}
+		id := store.OID(c.OldID)
+		if len(c.OldID) != 40 {
+			data, err := objects.Blob(c.OldID)
+			if err != nil {
+				return store.File{}, err
+			}
+			id = blobID(data)
+		}
+		return store.File{ID: id, Mode: c.OldMode}, nil
+	}
 	theirs := func(p string) (store.File, []byte, error) {
 		f, isDir, err := leafAt(filepath.Join(l.worktree, filepath.FromSlash(p)))
 		if err != nil || isDir || f.ID == "" {
@@ -102,12 +126,26 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 	}
 	if !l.replayed {
 		// h's files as they are now, which the uncommitted check found to be
-		// its commits' for these paths.
-		snap, err := r.Snap(ctx, api.SnapArgs{Checkout: h.meta.Name, Label: "land", Wait: true})
+		// its commits' for these paths, or a version the target holds.
+		snap, err := r.Snap(ctx, api.SnapArgs{Checkout: h.meta.Name, Label: "land"})
 		if err != nil {
 			return api.ApplyReply{}, err
 		}
-		defer func() { _ = r.Drop(context.WithoutCancel(ctx), api.DropArgs{Snapshot: snap.Snapshot.ID}) }()
+		id := snap.Snapshot.ID
+		defer func() {
+			if dropErr := r.Drop(context.WithoutCancel(ctx), api.DropArgs{Snapshot: id}); dropErr != nil && err == nil {
+				reply, err = api.ApplyReply{}, dropErr
+			}
+		}()
+		r.mu.RLock()
+		s := r.snapshots[id]
+		r.mu.RUnlock()
+		if s == nil {
+			return api.ApplyReply{}, failure("not_found", "no snapshot %s", id)
+		}
+		if snap, err = r.waitHashed(ctx, s); err != nil {
+			return api.ApplyReply{}, err
+		}
 		to, err := h.base.view.Store().Flatten(store.OID(snap.Snapshot.Tree))
 		if err != nil {
 			return api.ApplyReply{}, coded(err)
@@ -127,7 +165,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 	// pass merges every path, placing results unless dry.
 	pass := func(dry bool) (api.ApplyReply, error) {
 		reply := api.ApplyReply{Source: target.where, Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}}
-		for _, c := range l.changed {
+		for _, c := range changes {
 			if err := checkContext(ctx); err != nil {
 				return api.ApplyReply{}, err
 			}
@@ -139,7 +177,10 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			if err != nil {
 				return fail(err)
 			}
-			b := base[p]
+			b, err := base(c)
+			if err != nil {
+				return fail(err)
+			}
 			ours, current, isDir, err := overlayLeaf(t.fs, p)
 			if err != nil {
 				return fail(err)
@@ -155,15 +196,16 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 					b = ours
 				}
 			}
-			read := func(store.File) ([]byte, error) { return objects.Blob(oids[p]) }
+			read := func(store.File) ([]byte, error) { return objects.Blob(c.OldID) }
 			result, reason, out, before, err := mergeOverlay(t, p, b, f, data, read, s)
 			if err != nil {
 				return fail(err)
 			}
-			if result == marked && l.replayed {
-				result = conflict // a replay leaves no markers, as into the folder
+			if result == marked {
+				// Nothing records what markers would be merged from (see landInto).
+				result = conflict
 			}
-			if !dry && (result == applied || result == merged || result == marked) {
+			if !dry && (result == applied || result == merged) {
 				placed = append(placed, p)
 				if err := o.changes.placeAndRecordOverlay(t.fs, target.where, p, before, leafBytes{f, out}); err != nil {
 					return fail(err)
@@ -173,18 +215,15 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		}
 		return reply, nil
 	}
-	reply, err := func() (api.ApplyReply, error) {
+	reply, err = func() (api.ApplyReply, error) {
 		t.freeze.Lock()
 		defer t.freeze.Unlock()
 		r.mu.RLock()
 		defer r.mu.RUnlock()
-		switch {
-		case r.checkouts[t.meta.Name] != t || t.retired.Load():
-			return api.ApplyReply{}, failure("not_found", "no checkout %s", t.meta.Name)
-		case r.closed:
-			return api.ApplyReply{}, failure("io", "registry is closed")
+		if err := r.stillLiveLocked(t); err != nil {
+			return api.ApplyReply{}, err
 		}
-		if o.atomic && !o.dryRun {
+		if !o.dryRun {
 			probe, err := pass(true)
 			if err != nil || len(probe.Conflicts) != 0 {
 				probe.Refused = err == nil
@@ -192,7 +231,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			}
 		}
 		reply, err := pass(o.dryRun)
-		reply.Refused = err == nil && o.dryRun && o.atomic && len(reply.Conflicts) != 0
+		reply.Refused = err == nil && len(reply.Conflicts) != 0
 		return reply, err
 	}()
 	if len(placed) != 0 {
@@ -200,3 +239,6 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 	}
 	return reply, err
 }
+
+// gitlinkMode is the git mode of a submodule's commit in a tree.
+const gitlinkMode = 0o160000

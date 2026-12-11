@@ -550,18 +550,29 @@ checkout OTHER instead of the folder's: a part of a larger change, forked from
 the checkout that holds it, goes back onto that checkout's branch. OTHER's
 branch fast-forwards to CHECKOUT's HEAD, its index follows, and the files those
 commits change merge into OTHER against its HEAD. A file OTHER left alone takes
-CHECKOUT's version, OTHER's uncommitted edits stay on top, and an edit the
-commits already hold, such as one a fork inherited from OTHER and committed,
-is no conflict. The folder is not written.
+CHECKOUT's version, OTHER's uncommitted edits stay on top, and a file the
+commits leave as OTHER holds it, such as an edit a fork inherited and
+committed unchanged, is no conflict. A submodule's new commit stays for
+`git submodule update` there. The folder is not written.
+
+A version of a path that OTHER holds too does not count as CHECKOUT's
+uncommitted change: a fork may commit part of the work in progress it
+inherited, with `git add -p` too, and the rest stays uncommitted in OTHER.
+Unlike a land into the folder, the folder's edits a
+[pull](#pulling-the-folder-in-pull) merged into CHECKOUT do count, so they do
+not reach OTHER.
 
 The refusals of a land into the folder hold for OTHER in its place: a detached
 HEAD there, a branch holding commits CHECKOUT's are not based on (as for a
 checkout that never held that branch's commit), staged changes on the commits'
-paths, and conflicting files. `--markers` writes the conflict markers into
-OTHER, `--rebase` replays the commits onto OTHER's moved branch, and
-`--skip-dirty` and `--dry-run` work as without `--into`. OTHER is a checkout
-on this machine with a git directory. Such a land never marks CHECKOUT stale,
-since its folder does not hold the commits.
+paths, and conflicting files. On a conflict, run `git stash -u` in OTHER, land
+again, then `git stash pop` there: git writes the conflict markers and keeps
+the stash until they are resolved. `--markers` is refused with `--into`.
+`--rebase` replays the commits onto OTHER's moved branch, and `--skip-dirty`
+and `--dry-run` work as without `--into`. Both checkouts are on this machine,
+with git directories of the same repository, and a commit touching a path
+outside CHECKOUT's source paths is refused. Such a land never marks CHECKOUT
+stale, since its folder does not hold the commits.
 
 ## Pulling the folder in: `pull`
 

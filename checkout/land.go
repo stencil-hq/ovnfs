@@ -170,6 +170,13 @@ func (r *Registry) land(ctx context.Context, h *checkoutRecord, args api.LandArg
 	if plan.head, err = gitLeaves(ctx, private, tip); err != nil {
 		return api.LandReply{}, coded(err)
 	}
+	if target.into != nil {
+		held, err := r.liveTree(target.into)
+		if err != nil {
+			return api.LandReply{}, coded(err)
+		}
+		plan.held = held.files
+	}
 	landed, left, err := r.uncommitted(h, &plan)
 	if err != nil {
 		return api.LandReply{}, coded(err)
@@ -220,7 +227,7 @@ func (r *Registry) land(ctx context.Context, h *checkoutRecord, args api.LandArg
 	if target.into == nil {
 		files, err = r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, land: &plan, changes: changes})
 	} else {
-		files, err = r.mergeInto(ctx, h, target, old, &plan, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, changes: changes})
+		files, err = r.mergeInto(ctx, h, target, &plan, mergeOptions{dryRun: args.DryRun, changes: changes})
 	}
 	if err != nil {
 		return api.LandReply{}, err
@@ -232,6 +239,16 @@ func (r *Registry) land(ctx context.Context, h *checkoutRecord, args api.LandArg
 		return reply, nil
 	}
 	if !args.DryRun {
+		if target.into != nil {
+			// The branch lives in the target's git directory, which a removal
+			// since the merge takes with it.
+			r.mu.RLock()
+			err := r.stillLiveLocked(target.into)
+			r.mu.RUnlock()
+			if err != nil {
+				return api.LandReply{}, err
+			}
+		}
 		if _, _, err := repo.LandBranch(ctx, gitdir, branch, old, commit, false); err != nil {
 			return api.LandReply{}, failure("conflict", "the checkout's files are merged into %s as uncommitted edits, but %s did not move: %v", where, branch, refused(err))
 		}
