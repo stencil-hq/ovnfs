@@ -36,6 +36,25 @@ func newLandFixture(t *testing.T, rev string) *landFixture {
 	return f
 }
 
+// TestForkSaysWhereItLands checks that a fork of a git checkout warns that land
+// and apply write into the parent's folder, and names the git commands that
+// bring its commits into the parent instead.
+func TestForkSaysWhereItLands(t *testing.T) {
+	f := newLandFixture(t, "")
+	fork, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "land and apply write part into " + dir + ", not into checkout work; `git -C " + shellQuote(filepath.Join(f.mount, "work")) + " fetch " + shellQuote(filepath.Join(f.mount, "part")) + " HEAD` brings its commits to work as FETCH_HEAD, to merge, rebase or cherry-pick there"
+	if !slices.Contains(fork.Warnings, want) {
+		t.Fatalf("warnings = %q, want %q", fork.Warnings, want)
+	}
+}
+
 // commit writes files in the checkout and commits exactly them there.
 func (f *landFixture) commit(message string, files map[string]string) string {
 	f.t.Helper()
