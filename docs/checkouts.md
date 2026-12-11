@@ -259,9 +259,10 @@ so `land` and `apply` write it into that folder, never into the parent, and
 `fork` (like `new` on a checkout's root) says so in a warning. To bring a
 fork's commits into its parent instead, run `git fetch FORK HEAD` inside the
 parent, with FORK the fork's path, then merge, rebase or cherry-pick
-`FETCH_HEAD`. The fork started with the parent's uncommitted edits: while the
-parent still holds them uncommitted, git refuses to bring in a commit that
-changes those paths, so commit, stash or discard them there first.
+`FETCH_HEAD`. The fork started with the parent's uncommitted edits, and while
+the parent still holds them, git refuses to merge, rebase or cherry-pick a
+commit that would overwrite them: commit them there first, stash them with
+`git stash -u` (plain `git stash` leaves untracked files), or remove them.
 `new --from SNAP` opens a checkout on any snapshot, and
 `new --base CHECKOUT` on what a live checkout started from (its capture, which
 `--base` also takes by the id `ls --json` shows), with the git state that
