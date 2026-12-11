@@ -88,9 +88,9 @@ var ErrBranchDryRun = errors.New("--branch has no dry run")
 type BranchChange struct {
 	Path, Status string
 	// OldMode and NewMode are the path's git modes before and after, 0 where
-	// it is absent; OldID is its object before, "" where it is absent.
+	// it is absent; OldID and NewID are its objects, "" where it is absent.
 	OldMode, NewMode uint32
-	OldID            string
+	OldID, NewID     string
 }
 
 // branchUpdate is one path the branch's tree diff changes; a side where the
@@ -216,6 +216,9 @@ func (r *Repo) fetchBranch(ctx context.Context, gitdir, branch, before, want str
 		change := BranchChange{Path: c.Path, Status: string(c.Status), OldMode: uint32(c.Old.Mode), NewMode: uint32(c.New.Mode)}
 		if c.Old.Mode != 0 {
 			change.OldID = c.Old.ID.String()
+		}
+		if c.New.Mode != 0 {
+			change.NewID = c.New.ID.String()
 		}
 		updates[i] = branchUpdate{BranchChange: change, old: c.Old, next: c.New}
 	}

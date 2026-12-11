@@ -555,12 +555,14 @@ commits leave as OTHER holds it, such as an edit a fork inherited and
 committed unchanged, is no conflict. A submodule's new commit stays for
 `git submodule update` there. The folder is not written.
 
-A version of a path that OTHER holds too does not count as CHECKOUT's
-uncommitted change: a fork may commit part of the work in progress it
-inherited, with `git add -p` too, and the rest stays uncommitted in OTHER.
-Unlike a land into the folder, the folder's edits a
-[pull](#pulling-the-folder-in-pull) merged into CHECKOUT do count, so they do
-not reach OTHER.
+Only the commits reach OTHER. A version of a path CHECKOUT holds as it
+started (a fork's as its parent had it) does not count as its uncommitted
+change: a fork may commit part of the work in progress it inherited, with
+`git add -p` too, and the rest stays wherever OTHER keeps it, uncommitted,
+stashed or gone. A file it changed beyond what it inherited counts as a whole.
+Any other uncommitted version counts, as in a land into the
+folder, except that the folder's edits a [pull](#pulling-the-folder-in-pull)
+merged into CHECKOUT count too, so they never reach OTHER.
 
 The refusals of a land into the folder hold for OTHER in its place: a detached
 HEAD there, a branch holding commits CHECKOUT's are not based on (as for a

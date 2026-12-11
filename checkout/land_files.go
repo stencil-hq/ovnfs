@@ -29,9 +29,12 @@ type landFiles struct {
 	replayed            bool
 	worktree            string
 	live                map[string]store.File // the checkout's source leaves Registry.uncommitted compared
-	// held, for a land into another checkout, is that checkout's source leaves:
-	// a version it holds is not the landing checkout's own change.
-	held map[string]store.File
+	// started, for a land into another checkout, is the source leaves the
+	// checkout started from: a version it still holds is not its own change.
+	// inherited lists the commits' paths it holds such a version of, where the
+	// land takes their committed version instead of the live one.
+	started   map[string]store.File
+	inherited map[string]bool
 }
 
 func (l *landFiles) includes(p string) bool { return l.paths[p] }
@@ -77,31 +80,31 @@ func (l *landFiles) plan(h *checkoutRecord, from, to map[string]store.File, base
 // left the others. A replay lists every difference as left; otherwise two are
 // not the checkout's own: off the commits' paths, a version the folder already
 // holds, and on them, a pull's merge of the folder's edits, which land carries
-// back to the folder uncommitted. Into another checkout (l.held), a version
-// that checkout holds is not the checkout's own anywhere, and a pull's merge
-// is: it would carry the folder's edits there.
+// back to the folder uncommitted. Into another checkout (l.started), a
+// version the checkout started with is not its own anywhere, a replay's
+// included, and any other is; the commits' paths holding the first kind go to
+// l.inherited.
 func (r *Registry) uncommitted(h *checkoutRecord, l *landFiles) (landed, left []string, err error) {
 	live, err := r.liveTree(h)
 	if err != nil {
 		return nil, nil, err
 	}
 	l.live = live.files
-	base, err := h.base.view.Store().Flatten(h.base.view.Meta().Tree)
-	if err != nil {
-		return nil, nil, err
+	base, bases := l.started, folderBases{}
+	if base == nil {
+		if base, err = h.base.view.Store().Flatten(h.base.view.Meta().Tree); err != nil {
+			return nil, nil, err
+		}
+		if bases, err = r.folderBases(h); err != nil {
+			return nil, nil, err
+		}
+		bases.over(base, true)
 	}
-	bases, err := r.folderBases(h)
-	if err != nil {
-		return nil, nil, err
-	}
-	bases.over(base, true)
 	own := func(p string, f store.File) bool {
 		switch {
+		case l.started != nil:
+			return f != base[p]
 		case l.replayed:
-			return true
-		case l.held != nil && f == l.held[p]:
-			return false
-		case l.held != nil && l.includes(p):
 			return true
 		case l.includes(p):
 			_, pulled := bases.pulled[p]
@@ -117,22 +120,43 @@ func (r *Registry) uncommitted(h *checkoutRecord, l *landFiles) (landed, left []
 			left = append(left, p)
 		}
 	}
+	// inherits reports a path of the commits the checkout holds as it started.
+	inherits := func(p string) bool { return l.started != nil && l.includes(p) && !l.replayed }
 	for p, f := range live.files {
-		if f.Mode == store.ModeDir || f == l.head[p] || !own(p, f) {
+		if f.Mode == store.ModeDir || f == l.head[p] {
+			continue
+		}
+		mine := own(p, f)
+		if !mine && !inherits(p) {
 			continue
 		}
 		equal, err := l.sameWorktreeBlob(h, p, f, l.head[p], func() ([]byte, error) { return r.content(h, f, live.supplier(p)) })
 		if err != nil {
 			return nil, nil, err
 		}
-		if !equal {
+		switch {
+		case equal:
+		case mine:
 			note(p)
+		default:
+			l.inherited[p] = true
 		}
 	}
 	for p := range l.head {
-		// A path deliberately omitted by the projection isn't a deletion.
-		if f := live.files[p]; (f.ID == "" || f.Mode == store.ModeDir) && base[p].ID != "" && own(p, f) {
+		f := live.files[p]
+		if f.ID != "" && f.Mode != store.ModeDir {
+			continue
+		}
+		switch {
+		case l.started == nil:
+			// A path deliberately omitted by the projection isn't a deletion.
+			if base[p].ID != "" && own(p, f) {
+				note(p)
+			}
+		case own(p, store.File{}):
 			note(p)
+		case inherits(p):
+			l.inherited[p] = true
 		}
 	}
 	slices.Sort(landed)

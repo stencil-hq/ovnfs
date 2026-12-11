@@ -364,8 +364,9 @@ type LandArgs struct {
 	// Into names another local checkout of the same repository to land on
 	// instead of the folder: the branch checked out in its private git
 	// directory fast-forwards, and the files merge into it against its HEAD,
-	// so its uncommitted edits stay. A version of a path it holds is not the
-	// checkout's own uncommitted change. Markers cannot be combined with it.
+	// so its uncommitted edits stay; only the commits reach it. A version of
+	// a path the checkout holds as it started (a fork's as its parent had it)
+	// is not its own uncommitted change. Markers cannot be combined with it.
 	// Source in the reply is its path; the folder and the checkout's stale
 	// mark are left alone.
 	Into string `json:"into,omitempty"`

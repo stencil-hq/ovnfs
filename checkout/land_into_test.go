@@ -79,8 +79,7 @@ func TestLandIntoCheckout(t *testing.T) {
 }
 
 // TestLandIntoRefuses checks that whatever stands in the way stops a land into
-// a checkout before it or its branch changes, and that --markers writes the
-// conflict's markers there while the branch stays.
+// a checkout before it or its branch changes, --markers included.
 func TestLandIntoRefuses(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -144,29 +143,49 @@ func TestLandIntoRefuses(t *testing.T) {
 }
 
 // TestLandIntoLeavesInheritedWork lands a fork that committed part of the work
-// in progress it inherited, staged line by line, and left the rest: what the
-// checkout it came from still holds is not the fork's to commit, so the land
-// needs no --skip-dirty and that work stays uncommitted there.
+// in progress it inherited, staged line by line, and left the rest: what it
+// started with is not its own to commit, so the land needs no --skip-dirty,
+// and only the commit reaches the checkout it came from, whether that still
+// holds the work, set it aside, or committed more since (with --rebase).
 func TestLandIntoLeavesInheritedWork(t *testing.T) {
-	f := newLandFixture(t, "main")
-	f.put("work", "a.txt", "ONE\ntwo\nthree, in progress\n")
-	f.put("work", "wip.txt", "in progress\n")
-	if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
-		t.Fatal(err)
-	}
-	want := f.commitIn("part", t.TempDir(), "line one", map[string]string{"a.txt": "ONE\ntwo\nthree\n"})
-	f.put("part", "a.txt", "ONE\ntwo\nthree, in progress\n")
-	reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
-	if err != nil || reply.Commit != want || reply.Left != 0 || len(reply.Conflicts) != 0 {
-		t.Fatalf("land = %+v, %v; want part's commit landed", reply, err)
-	}
-	if got := f.git("work", "show", "HEAD:a.txt"); got != "ONE\ntwo\nthree" {
-		t.Errorf("work's HEAD a.txt = %q", got)
-	}
-	for p, want := range map[string]string{"a.txt": "ONE\ntwo\nthree, in progress\n", "wip.txt": "in progress\n"} {
-		if got := f.read("work", p); got != want {
-			t.Errorf("work %s = %q, want %q", p, got, want)
-		}
+	for _, tc := range []struct {
+		name    string
+		prepare func(f *landFixture)
+		rebase  bool
+		a       string // work's a.txt after the land
+	}{
+		{name: "work keeps it", a: "ONE\ntwo\nthree, in progress\n", prepare: func(*landFixture) {}},
+		{name: "work set it aside", a: "ONE\ntwo\nthree\n", prepare: func(f *landFixture) {
+			f.put("work", "a.txt", "one\ntwo\nthree\n")
+		}},
+		{name: "work committed since", rebase: true, a: "ONE\ntwo\nthree, in progress\n", prepare: func(f *landFixture) {
+			f.commit("work's", map[string]string{"c.txt": "work's c\n"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLandFixture(t, "main")
+			f.put("work", "a.txt", "ONE\ntwo\nthree, in progress\n")
+			f.put("work", "wip.txt", "in progress\n")
+			if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
+				t.Fatal(err)
+			}
+			tip := f.commitIn("part", t.TempDir(), "line one", map[string]string{"a.txt": "ONE\ntwo\nthree\n"})
+			f.put("part", "a.txt", "ONE\ntwo\nthree, in progress\n")
+			tc.prepare(f)
+			reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work", Rebase: tc.rebase})
+			if err != nil || reply.Left != 0 || len(reply.Conflicts) != 0 || tc.rebase != (reply.ReplayedFrom == tip) {
+				t.Fatalf("land = %+v, %v; want part's commit landed", reply, err)
+			}
+			if got := f.git("work", "show", "HEAD:a.txt"); got != "ONE\ntwo\nthree" {
+				t.Errorf("work's HEAD a.txt = %q", got)
+			}
+			if got := f.read("work", "a.txt"); got != tc.a {
+				t.Errorf("work a.txt = %q, want %q", got, tc.a)
+			}
+			if got := f.read("work", "wip.txt"); got != "in progress\n" {
+				t.Errorf("work wip.txt = %q", got)
+			}
+		})
 	}
 }
 

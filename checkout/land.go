@@ -171,11 +171,10 @@ func (r *Registry) land(ctx context.Context, h *checkoutRecord, args api.LandArg
 		return api.LandReply{}, coded(err)
 	}
 	if target.into != nil {
-		held, err := r.liveTree(target.into)
-		if err != nil {
-			return api.LandReply{}, coded(err)
+		if plan.started, err = r.startedFrom(ctx, h); err != nil {
+			return api.LandReply{}, err
 		}
-		plan.held = held.files
+		plan.inherited = map[string]bool{}
 	}
 	landed, left, err := r.uncommitted(h, &plan)
 	if err != nil {
@@ -241,7 +240,9 @@ func (r *Registry) land(ctx context.Context, h *checkoutRecord, args api.LandArg
 	if !args.DryRun {
 		if target.into != nil {
 			// The branch lives in the target's git directory, which a removal
-			// since the merge takes with it.
+			// takes with it, under the freeze lock held until the branch moved.
+			target.into.freeze.RLock()
+			defer target.into.freeze.RUnlock()
 			r.mu.RLock()
 			err := r.stillLiveLocked(target.into)
 			r.mu.RUnlock()

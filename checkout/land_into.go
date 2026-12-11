@@ -66,6 +66,28 @@ func lockMerges(a, b *checkoutRecord) (release func()) {
 	}
 }
 
+// startedFrom returns the source leaves h started from: the snapshot it was
+// opened on (a fork's parent as it was), or its capture. What pulls from the
+// folder brought in since is not among them.
+func (r *Registry) startedFrom(ctx context.Context, h *checkoutRecord) (map[string]store.File, error) {
+	r.mu.RLock()
+	var s *snapRecord
+	if h.meta.Parent != nil {
+		s = r.snapshots[*h.meta.Parent]
+	}
+	r.mu.RUnlock()
+	if s == nil {
+		leaves, err := h.base.view.Store().Flatten(h.base.view.Meta().Tree)
+		return leaves, coded(err)
+	}
+	snap, err := r.waitHashed(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	leaves, err := h.base.view.Store().Flatten(store.OID(snap.Snapshot.Tree))
+	return leaves, coded(err)
+}
+
 // basedOn refuses, as a branch the checkout's commits are not based on, a
 // private git directory that lacks old, the target's HEAD.
 func basedOn(private *git.Repo, old, branch string) error {
@@ -77,16 +99,18 @@ func basedOn(private *git.Repo, old, branch string) error {
 }
 
 // mergeInto merges the files of the commits l lands into target.into, whose
-// HEAD is old. A path the target still holds as old has takes h's version, one
-// it holds as h has stays, one it changed otherwise merges as text against
-// old's, and anything else is a conflict; with any conflict, nothing is
-// written. A submodule's commit has no file to merge. The target's freeze lock
-// is held throughout, as a pull holds it, so its file calls wait for the merge.
+// HEAD is old, taking the commits' version of each path: h's file when it
+// holds that version, the commit's blob where h holds what it started with
+// (l.inherited). A path the target still holds as old has takes that version,
+// one it holds as that version stays, one it changed otherwise merges as text
+// against old's, and anything else is a conflict; with any conflict, nothing
+// is written. A submodule's commit has no file to merge. The target's freeze
+// lock is held throughout, as a pull holds it, so its file calls wait.
 func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target landTarget, l *landFiles, o mergeOptions) (reply api.ApplyReply, err error) {
 	t := target.into
 	var changes []git.BranchChange
 	for _, c := range l.changed {
-		if c.OldMode == gitlinkMode || c.NewMode == gitlinkMode {
+		if (c.OldMode == 0 || c.OldMode == gitlinkMode) && (c.NewMode == 0 || c.NewMode == gitlinkMode) {
 			continue
 		}
 		for q := c.Path; q != "."; q = path.Dir(q) {
@@ -101,9 +125,9 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		return api.ApplyReply{}, coded(err)
 	}
 	defer objects.Close()
-	// base is p's leaf at old, from the commits' tree diff.
+	// base is p's leaf at old, from the commits' tree diff; a submodule's is none.
 	base := func(c git.BranchChange) (store.File, error) {
-		if c.OldID == "" {
+		if c.OldID == "" || c.OldMode == gitlinkMode {
 			return store.File{}, nil
 		}
 		id := store.OID(c.OldID)
@@ -116,7 +140,8 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		}
 		return store.File{ID: id, Mode: c.OldMode}, nil
 	}
-	theirs := func(p string) (store.File, []byte, error) {
+	theirs := func(c git.BranchChange) (store.File, []byte, error) {
+		p := c.Path
 		f, isDir, err := leafAt(filepath.Join(l.worktree, filepath.FromSlash(p)))
 		if err != nil || isDir || f.ID == "" {
 			return store.File{}, nil, err
@@ -126,7 +151,16 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 	}
 	if !l.replayed {
 		// h's files as they are now, which the uncommitted check found to be
-		// its commits' for these paths, or a version the target holds.
+		// its commits' for these paths, but for those in l.inherited.
+		committed, err := git.OpenPrivate(r.gitdirPath(h.meta.dir()))
+		if err != nil {
+			return api.ApplyReply{}, coded(err)
+		}
+		blobs, err := committed.Objects()
+		if err != nil {
+			return api.ApplyReply{}, coded(err)
+		}
+		defer blobs.Close()
 		snap, err := r.Snap(ctx, api.SnapArgs{Checkout: h.meta.Name, Label: "land"})
 		if err != nil {
 			return api.ApplyReply{}, err
@@ -150,13 +184,29 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		if err != nil {
 			return api.ApplyReply{}, coded(err)
 		}
-		theirs = func(p string) (store.File, []byte, error) {
-			f := to[p]
-			if f.ID == "" || f.Mode == store.ModeDir {
+		theirs = func(c git.BranchChange) (store.File, []byte, error) {
+			p := c.Path
+			if !l.inherited[p] {
+				f := to[p]
+				if f.ID == "" || f.Mode == store.ModeDir {
+					return store.File{}, nil, nil
+				}
+				data, err := h.base.view.Content(p, f.ID)
+				return f, data, err
+			}
+			if c.NewID == "" || c.NewMode == gitlinkMode {
 				return store.File{}, nil, nil
 			}
-			data, err := h.base.view.Content(p, f.ID)
-			return f, data, err
+			data, err := blobs.Blob(c.NewID)
+			if err != nil {
+				return store.File{}, nil, err
+			}
+			f := store.File{ID: blobID(data), Mode: c.NewMode}
+			if h.base.view.LFSLeaf(p, f.ID) {
+				// Only git could turn the pointer into the file it stands for.
+				return store.File{}, nil, failure("unsupported", "cannot land %s: it is a Git LFS file checkout %s changed after its commits", p, h.meta.Name)
+			}
+			return f, data, nil
 		}
 	}
 	s := sides{ours: "in checkout " + t.meta.Name, theirs: "in checkout " + h.meta.Name,
@@ -173,7 +223,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			fail := func(err error) (api.ApplyReply, error) {
 				return api.ApplyReply{}, coded(fmt.Errorf("%s: %w", p, err))
 			}
-			f, data, err := theirs(p)
+			f, data, err := theirs(c)
 			if err != nil {
 				return fail(err)
 			}
