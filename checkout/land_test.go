@@ -45,7 +45,11 @@ func TestForkSaysWhereItLands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "land and apply write part into " + fork.Checkout.Source + ", not into checkout work; to bring its commits into work, run `git fetch " + shellQuote(fork.Checkout.Path) + " HEAD && git merge --ff-only FETCH_HEAD` there"
+	dir, err := filepath.EvalSymlinks(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "land and apply write part into " + dir + ", not into checkout work; `git -C " + shellQuote(filepath.Join(f.mount, "work")) + " fetch " + shellQuote(filepath.Join(f.mount, "part")) + " HEAD` brings its commits to work as FETCH_HEAD, to merge, rebase or cherry-pick there"
 	if !slices.Contains(fork.Warnings, want) {
 		t.Fatalf("warnings = %q, want %q", fork.Warnings, want)
 	}
