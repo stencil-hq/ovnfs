@@ -110,12 +110,13 @@ func basedOn(private *git.Repo, old, branch string) error {
 // HEAD is old, taking the commits' version of each path: h's file when it
 // holds that version, the commit's blob where h holds what it started with
 // (l.inherited), and for a Git LFS file there, h's file when it is the object
-// the commit's pointer names. A path the target still holds as old has takes
-// that version, one it holds as that version stays, one it changed otherwise
-// merges as text against old's, and anything else is a conflict; with any
-// conflict, nothing is written. A submodule's commit has no file to merge. The
-// target's freeze lock is held throughout, as a pull holds it, so its file
-// calls wait.
+// the commit's pointer names, refusing the land otherwise; git-lfs's filter
+// and attributes decide which files those are, as for a capture. A path the
+// target still holds as old has takes that version, one it holds as that
+// version stays, one it changed otherwise merges as text against old's, and
+// anything else is a conflict; with any conflict, nothing is written. A
+// submodule's commit has no file to merge. The target's freeze lock is held
+// throughout, as a pull holds it, so its file calls wait.
 func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target landTarget, l *landFiles, o mergeOptions) (reply api.ApplyReply, err error) {
 	t := target.into
 	var placed []string // the target's paths written
@@ -185,9 +186,10 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			dropErr := r.Drop(context.WithoutCancel(ctx), api.DropArgs{Snapshot: id})
 			switch {
 			case dropErr == nil:
-			case len(placed) != 0:
-				// The merge is done; failing now would leave the target's
-				// files merged under a branch that did not move.
+			case len(placed) != 0 || len(reply.Conflicts) != 0:
+				// The merge is done, or its conflicts are the answer; failing
+				// now would leave the target's files merged under a branch
+				// that did not move, or hide the conflicts.
 				r.logf("land %s into %s: dropping snapshot %s: %v", h.meta.Name, t.meta.Name, id, dropErr)
 			case err == nil:
 				reply, err = api.ApplyReply{}, dropErr
@@ -205,18 +207,40 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		if to, err = h.base.view.Store().Flatten(store.OID(snap.Snapshot.Tree)); err != nil {
 			return api.ApplyReply{}, coded(err)
 		}
-		// lfs reports a path git-lfs stores, as git checks h's HEAD out.
+		// pointers holds the inherited paths whose committed blob git's
+		// checkout of h's HEAD replaces by a Git LFS object, decided before
+		// the target's locks are taken.
+		pointers := map[string]git.LFSPointer{}
+		var filter *git.LFSFilter
+		if filter, err = committed.LFSFilter(); err != nil {
+			return api.ApplyReply{}, coded(err)
+		}
 		var attrs *git.Attributes
-		lfs := func(p string) (bool, error) {
-			if attrs == nil {
-				read, err := committed.Attributes([]string{"filter"}, git.AttributeOptions{Source: "HEAD"})
-				if err != nil {
-					return false, err
-				}
-				attrs = read
+		for _, c := range changes {
+			p := c.Path
+			if filter == nil || !l.inherited[p] || c.NewID == "" || (c.NewMode != store.ModeFile && c.NewMode != store.ModeExec) || !filter.Smudges(p) {
+				continue
 			}
-			values, err := attrs.Check(p)
-			return err == nil && values[0] == "lfs", err
+			var data []byte
+			if data, err = blobs.Blob(c.NewID); err != nil {
+				return api.ApplyReply{}, coded(err)
+			}
+			pointer, ok := git.ParseLFSPointer(data)
+			if !ok {
+				continue
+			}
+			if attrs == nil {
+				if attrs, err = committed.Attributes([]string{"filter"}, git.AttributeOptions{Source: "HEAD"}); err != nil {
+					return api.ApplyReply{}, coded(err)
+				}
+			}
+			var values []string
+			if values, err = attrs.Check(p); err != nil {
+				return api.ApplyReply{}, coded(err)
+			}
+			if values[0] == "lfs" {
+				pointers[p] = pointer
+			}
 		}
 		theirs = func(c git.BranchChange) (store.File, []byte, error) {
 			p := c.Path
@@ -235,13 +259,7 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			if err != nil {
 				return store.File{}, nil, err
 			}
-			pointer, ok := git.ParseLFSPointer(data)
-			if ok {
-				if ok, err = lfs(p); err != nil {
-					return store.File{}, nil, err
-				}
-			}
-			if ok {
+			if pointer, ok := pointers[p]; ok {
 				// The live file is the object the pointer stands for when
 				// the inherited version is what was committed; any other
 				// object only git-lfs could write.

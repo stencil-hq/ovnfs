@@ -216,25 +216,27 @@ func TestLandIntoInheritedLFSFile(t *testing.T) {
 	pointer := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%x\nsize %d\n", sum, len(object))
 	for _, tc := range []struct {
 		name    string
-		lfs     bool   // b.txt has filter=lfs
+		lfs     bool   // git-lfs is configured to check out b.txt, which has filter=lfs
 		pointer string // what part commits as b.txt
 		refused string // the land fails saying this; "" lands it, nothing written for lfs
 	}{
 		{name: "pointer to the file", lfs: true, pointer: pointer},
 		{name: "pointer to another file", lfs: true, pointer: strings.Replace(pointer, "size ", "size 1", 1), refused: "it is a Git LFS file"},
-		{name: "not stored by git-lfs", pointer: strings.Replace(pointer, "size ", "size 1", 1)},
+		{name: "git-lfs not configured", pointer: strings.Replace(pointer, "size ", "size 1", 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLandFixture(t, "main")
-			if tc.lfs {
-				f.commit("lfs", map[string]string{".gitattributes": "b.txt filter=lfs\n"})
-			}
+			f.commit("lfs", map[string]string{".gitattributes": "b.txt filter=lfs\n"})
 			f.put("work", "b.txt", object)
 			if _, err := f.reg.Fork(context.Background(), api.ForkArgs{Checkout: "work", Name: "part"}); err != nil {
 				t.Fatal(err)
 			}
 			f.commitIn("part", t.TempDir(), "large file", map[string]string{"b.txt": tc.pointer})
 			f.put("part", "b.txt", object)
+			if tc.lfs {
+				// After the commit: git-lfs itself is not needed to land.
+				f.git("part", "config", "filter.lfs.process", "git-lfs filter-process")
+			}
 			reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
 			switch {
 			case tc.refused != "":
@@ -245,8 +247,8 @@ func TestLandIntoInheritedLFSFile(t *testing.T) {
 				if err != nil || len(reply.Conflicts)+len(reply.Applied)+len(reply.Merged) != 0 {
 					t.Fatalf("land = %+v, %v; want the pointer landed with nothing written", reply, err)
 				}
-			case err != nil:
-				t.Fatalf("land: %v; want the pointer text merged as text", err)
+			case err != nil || !reply.Refused || len(reply.Conflicts) != 1 || reply.Conflicts[0].Path != "b.txt":
+				t.Fatalf("land = %+v, %v; want the pointer text merged as text, conflicting over b.txt", reply, err)
 			}
 			if got := f.read("work", "b.txt"); got != object {
 				t.Errorf("work b.txt = %q, want the object", got)
