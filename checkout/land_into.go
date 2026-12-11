@@ -108,19 +108,20 @@ func basedOn(private *git.Repo, old, branch string) error {
 }
 
 // mergeInto merges the files of the commits l lands into target.into, whose
-// HEAD is old, taking the commits' version of each path: h's file when it
-// holds that version, the commit's blob where h holds what it started with
-// (l.inherited), and for a Git LFS file there, h's file when it is the object
-// the commit's pointer names, refusing the land otherwise; git-lfs's filter
-// and attributes decide which files those are, as for a capture. A path the
-// target still holds as old has takes that version, one it holds as that
-// version stays, one it changed otherwise merges as text against old's, and
-// anything else is a conflict; with any conflict, nothing is written. Where
-// git checks a path out with CRLF line endings in the target, old's version
-// and the commits' blob merge and land in that form, unless the target holds
-// the file with LF line endings. A submodule's commit has no file to merge.
-// The target's freeze lock is held throughout, as a pull holds it, so its
-// file calls wait.
+// HEAD is old, taking the commits' version of each path. For a regular file
+// git converts at most the line endings of, that is the commits' blob, and
+// old's version and it merge and land in the form git checks them out in the
+// target, unless that is CRLF and the target holds the file with LF line
+// endings. Otherwise it is h's file when it holds that version, the commit's
+// blob where h holds what it started with (l.inherited), and for a Git LFS
+// file there, h's file when it is the object the commit's pointer names,
+// refusing the land otherwise; git-lfs's filter and attributes decide which
+// files those are, as for a capture. A path the target still holds as old has
+// takes that version, one it holds as that version stays, one it changed
+// otherwise merges as text against old's, and anything else is a conflict;
+// with any conflict, nothing is written. A submodule's commit has no file to
+// merge. The target's freeze lock is held throughout, as a pull holds it, so
+// its file calls wait.
 func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target landTarget, l *landFiles, o mergeOptions) (reply api.ApplyReply, err error) {
 	t := target.into
 	var placed []string // the target's paths written
@@ -141,10 +142,6 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		return api.ApplyReply{}, coded(err)
 	}
 	defer objects.Close()
-	worktree, err := checkoutEOLs(ctx, target.repo, changes)
-	if err != nil {
-		return api.ApplyReply{}, coded(err)
-	}
 	committed, err := git.OpenPrivate(l.commits)
 	if err != nil {
 		return api.ApplyReply{}, coded(err)
@@ -154,6 +151,10 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 		return api.ApplyReply{}, coded(err)
 	}
 	defer blobs.Close()
+	worktree, err := checkoutEOLs(ctx, target.repo, committed, changes)
+	if err != nil {
+		return api.ApplyReply{}, coded(err)
+	}
 	// base is p's leaf at old, from the commits' tree diff; a submodule's is none.
 	base := func(c git.BranchChange) (store.File, error) {
 		if c.OldID == "" || c.OldMode == gitlinkMode {
@@ -307,10 +308,10 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 			if err != nil {
 				return fail(err)
 			}
-			// Where git converts only line endings, the commit's blob lands
+			// Where git converts at most line endings, the commit's blob lands
 			// in the target's form, whatever form h's file or a replay's has.
 			form, converts := worktree[p]
-			crlf := converts && !isDir && !lfForm(ours, current)
+			crlf := converts && form.crlf && !isDir && !lfForm(ours, current)
 			var f store.File
 			var data []byte
 			if converts && regularMode(c.NewMode) {
@@ -393,14 +394,22 @@ func (r *Registry) mergeInto(ctx context.Context, h *checkoutRecord, target land
 	return reply, err
 }
 
-// checkoutEOLs lists the paths of changes git checks out with CRLF line
-// endings in repo's work tree, as HEAD's attributes and repo's configuration
-// decide. A path git converts in a way only git can (a filter, ident or an
-// encoding) is left out, as is one only a submodule's commit holds.
-func checkoutEOLs(ctx context.Context, repo *git.Repo, changes []git.BranchChange) (map[string]eolOut, error) {
+// checkoutEOLs decides, for the regular files of changes, how git checks them
+// out in repo's work tree: by repo's configuration and the attributes of
+// committed's HEAD, the commits'. A path git would pass through a filter
+// either repository configures, an ident or an encoding is left out, as is
+// one only a submodule's commit or a symlink holds.
+func checkoutEOLs(ctx context.Context, repo, committed *git.Repo, changes []git.BranchChange) (map[string]eolOut, error) {
 	conv, err := repo.Conversion(ctx)
 	if err != nil {
 		return nil, err
+	}
+	theirs, err := committed.Conversion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for name := range theirs.Filters {
+		conv.Filters[name] = true
 	}
 	var attrs *git.Attributes
 	out := map[string]eolOut{}
@@ -409,7 +418,7 @@ func checkoutEOLs(ctx context.Context, repo *git.Repo, changes []git.BranchChang
 			continue
 		}
 		if attrs == nil {
-			if attrs, err = repo.Attributes(conversionAttrs, git.AttributeOptions{Source: "HEAD"}); err != nil {
+			if attrs, err = committed.Attributes(conversionAttrs, git.AttributeOptions{Source: "HEAD"}); err != nil {
 				return nil, err
 			}
 		}
@@ -417,7 +426,7 @@ func checkoutEOLs(ctx context.Context, repo *git.Repo, changes []git.BranchChang
 		if err != nil {
 			return nil, err
 		}
-		if o, ok := checkoutEOL(values, conv); ok && o.crlf {
+		if o, ok := checkoutEOL(values, conv); ok {
 			out[c.Path] = o
 		}
 	}

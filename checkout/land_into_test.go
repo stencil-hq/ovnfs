@@ -222,6 +222,7 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 		nl         string   // the line ending of the checkouts' files
 		partNL     string   // the line ending of the a.txt part commits, when not nl
 		rebase     bool     // work commits since part forked, so part's commits replay
+		lf         bool     // git checks text out with LF line endings
 	}{
 		{name: "eol attribute", attributes: crlf, nl: "\r\n"},
 		{name: "core.autocrlf", config: autocrlf, nl: "\r\n"},
@@ -230,6 +231,7 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 		{name: "LF files under an eol attribute, rebased", attributes: crlf, nl: "\n", rebase: true},
 		{name: "part's LF file into CRLF files", config: autocrlf, nl: "\r\n", partNL: "\n"},
 		{name: "part's CRLF file into LF files", config: autocrlf, nl: "\n", partNL: "\r\n"},
+		{name: "part's CRLF file under core.autocrlf=input", config: []string{"core.autocrlf", "input"}, nl: "\n", partNL: "\r\n", lf: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateGit(t)
@@ -264,12 +266,17 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 			}
 			f.put("work", "a.txt", lines("one\ntwo\nthree, work's\n"))
 			f.put("work", "b.txt", lines("b\n")) // set aside
-			want := f.commitIn("part", worktree(), "part", map[string]string{"a.txt": partLines("ONE\ntwo\nthree\n"), "b.txt": lines("B\n")})
+			want := f.commitIn("part", worktree(), "part", map[string]string{"a.txt": partLines("ONE\ntwo\nthree\n"), "b.txt": lines("B\n"), "new.txt": partLines("new\n")})
 			f.put("part", "b.txt", lines("B\nmore\n")) // the rest left out, as git add -p does
 			if blob := f.git("part", "cat-file", "blob", "HEAD:a.txt"); strings.Contains(blob, "\r") {
 				t.Fatalf("part committed a.txt as %q; want LF line endings", blob)
 			}
 
+			// A dry run reads the commits before work's repository has them.
+			dry, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work", Rebase: tc.rebase, DryRun: true})
+			if err != nil || dry.Refused || len(dry.Merged) != 1 || f.read("work", "new.txt") != "<absent>" {
+				t.Fatalf("dry run = %+v, %v; want a.txt to merge and nothing written", dry, err)
+			}
 			reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work", Rebase: tc.rebase})
 			if err != nil || reply.Refused || tc.rebase != (reply.ReplayedFrom == want) {
 				t.Fatalf("land = %+v, %v; want the edits merged", reply, err)
@@ -277,7 +284,12 @@ func TestLandIntoCRLFCheckout(t *testing.T) {
 			if got := f.git("work", "rev-parse", "HEAD"); !tc.rebase && got != want {
 				t.Errorf("work's HEAD = %s; want part's commit %s", got, want)
 			}
-			for p, data := range map[string]string{"a.txt": lines("ONE\ntwo\nthree, work's\n"), "b.txt": lines("B\n")} {
+			// A file new to work takes the form git checks it out in.
+			newFile := "new\r\n"
+			if tc.lf {
+				newFile = "new\n"
+			}
+			for p, data := range map[string]string{"a.txt": lines("ONE\ntwo\nthree, work's\n"), "b.txt": lines("B\n"), "new.txt": newFile} {
 				if got := f.read("work", p); got != data {
 					t.Errorf("work's %s = %q; want %q", p, got, data)
 				}
@@ -314,8 +326,11 @@ func TestLandIntoInheritedLFSFile(t *testing.T) {
 			f.commitIn("part", t.TempDir(), "large file", map[string]string{"b.txt": tc.pointer})
 			f.put("part", "b.txt", object)
 			if tc.lfs {
-				// After the commit: git-lfs itself is not needed to land.
+				// After the commit: git-lfs itself is not needed to land. Only
+				// part's configuration names the filter, and work's would
+				// convert line endings without it.
 				f.git("part", "config", "filter.lfs.process", "git-lfs filter-process")
+				f.git("work", "config", "core.autocrlf", "true")
 			}
 			reply, err := f.reg.Land(context.Background(), api.LandArgs{Checkout: "part", Into: "work"})
 			switch {

@@ -550,9 +550,9 @@ checkout OTHER instead of the folder's: a part of a larger change, forked from
 the checkout that holds it, goes back onto that checkout's branch. OTHER's
 branch fast-forwards to CHECKOUT's HEAD, its index follows, and the files those
 commits change merge into OTHER against its HEAD, with the line endings git
-checks them out with there (`core.autocrlf`, `core.eol`, and the `text` and
-`eol` attributes of OTHER's HEAD); a file OTHER holds with LF line endings
-keeps them. A file OTHER left alone takes
+checks them out with there (OTHER's `core.autocrlf` and `core.eol`, and the
+`text` and `eol` attributes the commits carry); a file OTHER holds with LF
+line endings keeps them. A file OTHER left alone takes
 CHECKOUT's version, OTHER's uncommitted edits stay on top, and a file the
 commits leave as OTHER holds it, such as an edit a fork inherited and
 committed unchanged, is no conflict. A submodule's new commit stays for
