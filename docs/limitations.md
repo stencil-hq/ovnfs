@@ -37,10 +37,10 @@
   installation. When it starts, the daemon asks the git on `PATH` (`git var`,
   git 2.42 or later; not macOS's `/usr/bin/git`) where its system
   configuration and attributes live, such as under Homebrew's or Git for
-  Windows' prefix, and asks again only a minute after git failed to answer
-  or the file it named went away. Without such a git it reads
-  `/etc/gitconfig` (no system configuration on Windows) and
-  `/etc/gitattributes`. `GIT_CONFIG_SYSTEM` names the configuration file
+  Windows' prefix. Without such a git it reads `/etc/gitconfig` (no system
+  configuration on Windows) and `/etc/gitattributes`, and asks again a
+  minute later if no git answered; it also asks again a minute after the
+  file git named went away. `GIT_CONFIG_SYSTEM` names the configuration file
   instead. Search reads `core.excludesFile` from `GIT_CONFIG_SYSTEM` or
   `/etc/gitconfig` only, as ripgrep does. ovnfs cannot expand `%(prefix)/`
   paths.

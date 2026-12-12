@@ -89,10 +89,10 @@ func TestSystemFileAsksAgainWhenTheFileWent(t *testing.T) {
 	}
 }
 
-// TestSystemFileKeepsAnswerGitCannotRepeat removes the file git named, as an
-// upgrade does while it swaps git: a question then fails, and the answer git
-// gave stays until git answers again.
-func TestSystemFileKeepsAnswerGitCannotRepeat(t *testing.T) {
+// TestSystemFileFallsBackWhenGitWent removes git and the file it named, as an
+// uninstall does, or an upgrade while it swaps git: the fallback serves until
+// git answers again.
+func TestSystemFileFallsBackWhenGitWent(t *testing.T) {
 	path := file(t, "gitconfig", "")
 	fail := false
 	asked := fakeGit(t, 0, func(string) (string, error) {
@@ -106,13 +106,68 @@ func TestSystemFileKeepsAnswerGitCannotRepeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	fail = true
-	for range 2 {
-		if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != path {
-			t.Fatalf("SystemFile after a failed question = %q; want %q", got, path)
+	SystemFile("GIT_CONFIG_SYSTEM", "fallback")
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" {
+		t.Errorf("SystemFile once git and its file went = %q; want the fallback", got)
+	}
+	path = file(t, "reinstalled", "")
+	fail = false
+	SystemFile("GIT_CONFIG_SYSTEM", "fallback")
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != path || *asked != 4 {
+		t.Errorf("SystemFile once git is back = %q after %d questions; want %q after 4", got, *asked, path)
+	}
+}
+
+// TestSystemFileTakesOldGitsAnswer asks a git that predates git var's answer:
+// it knows no such file, and is not asked again.
+func TestSystemFileTakesOldGitsAnswer(t *testing.T) {
+	asked := fakeGit(t, 0, func(string) (string, error) { return "", nil })
+	for range 3 {
+		if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || *asked != 1 {
+			t.Fatalf("SystemFile = %q after %d questions; want the fallback after 1", got, *asked)
 		}
 	}
-	if *asked != 3 {
-		t.Errorf("git asked %d times; want each call to ask again while the file is gone", *asked)
+}
+
+// TestSystemFileAsksOneAtATime holds a background question: calls meanwhile
+// return the fallback at once and ask nothing more.
+func TestSystemFileAsksOneAtATime(t *testing.T) {
+	path := file(t, "gitconfig", "")
+	fail := true
+	asked := fakeGit(t, 0, func(string) (string, error) {
+		if fail {
+			return "", errors.New("no git")
+		}
+		return path, nil
+	})
+	var held []func()
+	background = func(ask func()) { held = append(held, ask) }
+	SystemFile("GIT_CONFIG_SYSTEM", "fallback")
+	fail = false
+	for range 2 {
+		if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || len(held) != 1 || *asked != 1 {
+			t.Fatalf("SystemFile while a question waits = %q with %d held after %d questions; want the fallback, 1 held, 1 asked", got, len(held), *asked)
+		}
+	}
+	held[0]()
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != path {
+		t.Errorf("SystemFile after the answer = %q; want %q", got, path)
+	}
+}
+
+// TestGitVarOldGit asks a git that rejects the variable with git's usage exit
+// status, as one before 2.42 does.
+func TestGitVarOldGit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake git is a shell script")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\necho 'usage: git var (-l | <variable>)' >&2\nexit 129\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	if got, err := gitVar("GIT_CONFIG_SYSTEM"); got != "" || err != nil {
+		t.Errorf("git var = %q, %v; want no file and no error", got, err)
 	}
 }
 

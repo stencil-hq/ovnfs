@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,8 +23,9 @@ var systemFiles = struct {
 
 type systemFile struct {
 	path     string
-	answered bool // git named path; else path is the fallback
-	existed  bool // path existed when git named it
+	fallback string
+	answered bool // git answered: path is the file it named, or fallback when it knows none
+	existed  bool // path existed when git answered
 	asking   bool
 	askedAt  time.Time
 }
@@ -41,16 +43,17 @@ var background = func(ask func()) { go ask() }
 // GIT_CONFIG_SYSTEM or GIT_ATTR_SYSTEM. The location depends on the prefix git
 // was installed to (Homebrew's /opt/homebrew/etc, Git for Windows'
 // <install>\etc), so the first call asks the git on PATH and waits for the
-// answer; later calls return the answer kept. Without git, or with one older
-// than 2.42, it is fallback. A minute after git failed to answer, or after the
-// file it named has gone (git moved), a call asks again in the background and
-// keeps returning the old answer until the new one arrives; a failure keeps it.
+// answer; later calls return the answer kept. A git older than 2.42 answers
+// that it knows no such file: that is fallback, for good. Without an answer
+// (no git, git failed) it is fallback too, and a call a minute later asks
+// again in the background, as it does once the file git named has gone (git
+// moved), returning what it has until the new answer arrives.
 func SystemFile(name, fallback string) string {
 	systemFiles.Lock()
 	f := systemFiles.m[name]
 	if f == nil {
 		defer systemFiles.Unlock()
-		f = &systemFile{path: fallback}
+		f = &systemFile{path: fallback, fallback: fallback}
 		systemFiles.m[name] = f
 		f.learn(askGit(name))
 		return f.path
@@ -71,11 +74,16 @@ func SystemFile(name, fallback string) string {
 	return path
 }
 
-// learn takes git's answer, if it gave one. The caller holds systemFiles.
+// learn takes git's answer, "" when git knows no such file, or its failure to
+// answer. The caller holds systemFiles.
 func (f *systemFile) learn(path string, err error) {
 	f.askedAt = time.Now()
-	if err != nil || path == "" {
+	if err != nil {
+		f.path, f.answered = f.fallback, false
 		return
+	}
+	if path == "" {
+		path = f.fallback
 	}
 	f.path, f.answered, f.existed = path, true, exists(path)
 }
@@ -112,11 +120,33 @@ func exists(path string) bool {
 
 // gitVar runs `git var name` with no GIT_ variables, so the answer is git's
 // built-in location rather than what GIT_CONFIG_SYSTEM or a NOSYSTEM variable
-// says for this process. It runs in git's own directory, away from the
-// caller's repository and any ovnfs mount. On macOS /usr/bin/git is a shim
-// that asks to install the developer tools when they are missing, and the
-// Apple git behind it predates git var's answer, so it is not asked.
+// says for this process; "" when git knows no such variable (before 2.42). It
+// gives up after 10 seconds, finding git on PATH included: a PATH entry inside
+// a mount the daemon has yet to serve again would wait on the daemon itself.
 func gitVar(name string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	type answer struct {
+		path string
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		path, err := runGitVar(ctx, name)
+		done <- answer{path, err}
+	}()
+	select {
+	case a := <-done:
+		return a.path, a.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// runGitVar runs git var in git's own directory, away from the caller's
+// repository. On macOS /usr/bin/git is a shim that opens a dialog offering to
+// install the developer tools when they are missing, so it is not asked.
+func runGitVar(ctx context.Context, name string) (string, error) {
 	program, err := exec.LookPath("git")
 	if err != nil {
 		return "", err
@@ -124,8 +154,6 @@ func gitVar(name string) (string, error) {
 	if runtime.GOOS == "darwin" && program == "/usr/bin/git" {
 		return "", exec.ErrNotFound
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, program, "var", name)
 	cmd.Dir = filepath.Dir(program)
 	for _, v := range os.Environ() {
@@ -135,6 +163,9 @@ func gitVar(name string) (string, error) {
 	}
 	proc.Prepare(cmd)
 	out, err := cmd.Output()
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 129 {
+		return "", nil // usage: git var predates name
+	}
 	if err != nil {
 		return "", err
 	}

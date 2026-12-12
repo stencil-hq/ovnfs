@@ -72,8 +72,8 @@ func OpenPrivate(gitdir string) (*Repo, error) {
 
 // FindSystemFiles asks the git on PATH where it keeps its system gitconfig and
 // gitattributes, which every later read of configuration or attributes in this
-// process uses. A daemon calls it before it mounts, since a PATH entry inside
-// its mount would make the question wait on the daemon itself.
+// process uses. A daemon calls it when it starts, before it serves anything,
+// so that no read of configuration waits for git.
 func FindSystemFiles() { config.FindSystemFiles() }
 
 // IsRoot reports whether dir holds a .git entry, the cheap check made before Open while walking.
