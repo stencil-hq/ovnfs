@@ -316,8 +316,8 @@ type AttributeOptions struct {
 }
 
 // Attributes prepares queries for names with r's attribute files and
-// core.ignorecase. The system file is /etc/gitattributes (git's own path depends
-// on its install prefix), skipped when GIT_ATTR_NOSYSTEM is true.
+// core.ignorecase. The system file is the one the git on PATH reads
+// (config.SystemAttributes), skipped when GIT_ATTR_NOSYSTEM is true.
 func (r *Repo) Attributes(names []string, opts AttributeOptions) (*Attributes, error) {
 	if len(names) == 0 {
 		return nil, errors.New("no attribute specified")
@@ -383,7 +383,7 @@ func (r *Repo) Attributes(names []string, opts AttributeOptions) (*Attributes, e
 	}
 	var system []attrRule
 	if !noSystem {
-		system = read(readHostAttributes("/etc/gitattributes"))
+		system = read(readHostAttributes(config.SystemAttributes()))
 	}
 	if global != "" {
 		a.outer = append(a.outer, read(readHostAttributes(global)))
