@@ -24,8 +24,8 @@ var systemFiles = struct {
 type systemFile struct {
 	path     string // the file git named, or fallback until it named one
 	fallback string
-	answered bool // git answered: path is the file it named, or fallback when it knows none
-	existed  bool // path existed when git answered
+	answered bool // git answered, naming path or knowing no such file
+	named    bool // git named path, and it existed then
 	asking   bool
 	askedAt  time.Time
 	first    chan struct{} // closed once the first question ends
@@ -78,16 +78,18 @@ func SystemFile(name, fallback string) string {
 	}
 
 	systemFiles.Lock()
-	path, answered, existed, due := f.path, f.answered, f.existed, !f.asking && time.Since(f.askedAt) >= askAgainAfter
+	path, answered, named, askedAt := f.path, f.answered, f.named, f.askedAt
+	due := !f.asking && time.Since(askedAt) >= askAgainAfter
 	systemFiles.Unlock()
-	gone := answered && existed && path != fallback && !exists(path)
+	gone := named && !exists(path)
 	if gone {
 		path = fallback
 	}
 	if due && (!answered || gone) {
 		systemFiles.Lock()
-		again := !f.asking
-		f.asking = true
+		// Unless another call asked meanwhile.
+		again := !f.asking && f.askedAt.Equal(askedAt)
+		f.asking = f.asking || again
 		systemFiles.Unlock()
 		if again {
 			f.ask(name)
@@ -102,6 +104,7 @@ func (f *systemFile) ask(name string) {
 	ask := askGit
 	background(func() {
 		path, err := ask(name)
+		named := err == nil && exists(path)
 		systemFiles.Lock()
 		defer systemFiles.Unlock()
 		f.asking = false
@@ -110,7 +113,7 @@ func (f *systemFile) ask(name string) {
 			if path == "" {
 				path = f.fallback
 			}
-			f.path, f.answered, f.existed = path, true, exists(path)
+			f.path, f.answered, f.named = path, true, named
 		}
 		select {
 		case <-f.first:

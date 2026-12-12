@@ -169,6 +169,22 @@ func TestSystemFileWaitsBrieflyForGit(t *testing.T) {
 	}
 }
 
+// TestSystemFileAsksAgainWhenGitNamedTheFallback has git name the fallback
+// itself, as a distribution's git names /etc/gitconfig: once that file goes,
+// git is asked again.
+func TestSystemFileAsksAgainWhenGitNamedTheFallback(t *testing.T) {
+	fallback := file(t, "gitconfig", "")
+	asked := fakeGit(t, 0, func(string) (string, error) { return fallback, nil })
+	SystemFile("GIT_CONFIG_SYSTEM", fallback)
+	if err := os.Remove(fallback); err != nil {
+		t.Fatal(err)
+	}
+	SystemFile("GIT_CONFIG_SYSTEM", fallback)
+	if *asked != 2 {
+		t.Errorf("git asked %d times; want again once its file went", *asked)
+	}
+}
+
 // TestSystemFileTakesOldGitsAnswer asks a git that predates git var's answer:
 // it knows no such file, and is not asked again, even once the fallback goes.
 func TestSystemFileTakesOldGitsAnswer(t *testing.T) {
