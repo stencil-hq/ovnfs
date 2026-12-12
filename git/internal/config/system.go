@@ -29,6 +29,7 @@ type systemFile struct {
 	asking   bool
 	askedAt  time.Time
 	first    chan struct{} // closed once the first question ends
+	deadline time.Time     // when calls stop waiting for the first answer
 }
 
 // askGit answers SystemFile's question; tests replace it.
@@ -45,8 +46,9 @@ var firstWait, askAgainAfter = 10 * time.Second, time.Minute
 // GIT_CONFIG_SYSTEM or GIT_ATTR_SYSTEM. The location depends on the prefix git
 // was installed to (Homebrew's /opt/homebrew/etc, Git for Windows'
 // <install>\etc), so it asks the git on PATH, once: calls wait for that first
-// answer, up to 10 seconds, and later calls return the answer kept. A git
-// older than 2.42 answers that it knows no such file, and fallback serves.
+// answer until 10 seconds after the first call, and later calls return the
+// answer kept. A git older than 2.42 answers that it knows no such file, and
+// fallback serves.
 // fallback also serves while no git answered (none on PATH, or git failed)
 // and while the file git named is gone; a call then asks again in the
 // background, a minute or more after the last question, one question at a
@@ -55,7 +57,7 @@ func SystemFile(name, fallback string) string {
 	systemFiles.Lock()
 	f := systemFiles.m[name]
 	if f == nil {
-		f = &systemFile{path: fallback, fallback: fallback, asking: true, first: make(chan struct{})}
+		f = &systemFile{path: fallback, fallback: fallback, asking: true, first: make(chan struct{}), deadline: time.Now().Add(firstWait)}
 		systemFiles.m[name] = f
 		systemFiles.Unlock()
 		f.ask(name)
@@ -65,25 +67,31 @@ func SystemFile(name, fallback string) string {
 	select {
 	case <-f.first:
 	default:
-		timer := time.NewTimer(firstWait)
-		select {
-		case <-f.first:
-		case <-timer.C:
+		if wait := time.Until(f.deadline); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-f.first:
+			case <-timer.C:
+			}
+			timer.Stop()
 		}
-		timer.Stop()
 	}
 
 	systemFiles.Lock()
-	gone := f.answered && f.existed && !exists(f.path)
-	path := f.path
-	if gone {
-		path = f.fallback
-	}
-	again := !f.asking && time.Since(f.askedAt) >= askAgainAfter && (!f.answered || gone)
-	f.asking = f.asking || again
+	path, answered, existed, due := f.path, f.answered, f.existed, !f.asking && time.Since(f.askedAt) >= askAgainAfter
 	systemFiles.Unlock()
-	if again {
-		f.ask(name)
+	gone := answered && existed && path != fallback && !exists(path)
+	if gone {
+		path = fallback
+	}
+	if due && (!answered || gone) {
+		systemFiles.Lock()
+		again := !f.asking
+		f.asking = true
+		systemFiles.Unlock()
+		if again {
+			f.ask(name)
+		}
 	}
 	return path
 }

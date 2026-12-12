@@ -154,9 +154,14 @@ func TestSystemFileWaitsBrieflyForGit(t *testing.T) {
 	fakeGit(t, time.Hour, func(string) (string, error) { return path, nil })
 	var held []func()
 	background = func(ask func()) { held = append(held, ask) }
-	firstWait = time.Millisecond
+	firstWait = 50 * time.Millisecond
 	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || len(held) != 1 {
 		t.Fatalf("SystemFile before git answers = %q with %d questions held; want the fallback, 1 held", got, len(held))
+	}
+	firstWait = 2 * time.Second
+	start := time.Now()
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || len(held) != 1 || time.Since(start) >= time.Second {
+		t.Fatalf("SystemFile past the first call's wait = %q with %d questions held after %v; want the fallback at once, 1 held", got, len(held), time.Since(start))
 	}
 	held[0]()
 	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != path || len(held) != 1 {
@@ -165,11 +170,16 @@ func TestSystemFileWaitsBrieflyForGit(t *testing.T) {
 }
 
 // TestSystemFileTakesOldGitsAnswer asks a git that predates git var's answer:
-// it knows no such file, and is not asked again.
+// it knows no such file, and is not asked again, even once the fallback goes.
 func TestSystemFileTakesOldGitsAnswer(t *testing.T) {
+	fallback := file(t, "gitconfig", "")
 	asked := fakeGit(t, 0, func(string) (string, error) { return "", nil })
-	for range 3 {
-		if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || *asked != 1 {
+	SystemFile("GIT_CONFIG_SYSTEM", fallback)
+	if err := os.Remove(fallback); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got := SystemFile("GIT_CONFIG_SYSTEM", fallback); got != fallback || *asked != 1 {
 			t.Fatalf("SystemFile = %q after %d questions; want the fallback after 1", got, *asked)
 		}
 	}
