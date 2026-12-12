@@ -32,7 +32,8 @@ type Options struct {
 	// worktree:. Empty for a bare repository or none.
 	WorkTree string
 	// LookupEnv reads the environment (HOME, XDG_CONFIG_HOME, GIT_CONFIG_*);
-	// nil means os.LookupEnv.
+	// nil means os.LookupEnv. The git asked for the system file when
+	// GIT_CONFIG_SYSTEM is unset is found on the process's own PATH.
 	LookupEnv func(string) (string, bool)
 	// Branch returns the full ref name HEAD points to ("refs/heads/main"),
 	// also for an unborn branch, or "" when HEAD is detached; it is called

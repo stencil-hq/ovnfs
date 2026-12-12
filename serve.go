@@ -27,6 +27,7 @@ import (
 	"github.com/stencil-hq/ovnfs/checkout"
 	"github.com/stencil-hq/ovnfs/export"
 	ovnfuse "github.com/stencil-hq/ovnfs/fuse"
+	"github.com/stencil-hq/ovnfs/git"
 	"github.com/stencil-hq/ovnfs/manifest"
 	"github.com/stencil-hq/ovnfs/overlay"
 	"github.com/stencil-hq/ovnfs/smb"
@@ -248,6 +249,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	var fuseServer atomic.Pointer[ovnfuse.Server] // the in-process FUSE mount; nil otherwise
 	var checkoutShares *shares
 	userHome, _ := os.UserHomeDir()
+	git.FindSystemFiles()
 	lk := newLinks(hub.emit)
 	node, err := loadNode(state)
 	if err != nil {

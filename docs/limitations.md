@@ -34,12 +34,16 @@
   checkout's lock, as remote checkouts wait for content. On Windows a
   `git lfs smudge` that times out may keep downloading after the read failed.
 - ovnfs reads git repositories with its own implementation, not a git
-  installation. It asks the git on `PATH` (`git var`, git 2.42 or later)
-  where its system configuration and attributes live, such as Homebrew's or
-  Git for Windows' prefix; without such a git it reads `/etc/gitconfig` and
-  `/etc/gitattributes` (no system configuration on Windows).
-  `GIT_CONFIG_SYSTEM` still names the configuration file. It cannot expand
-  `%(prefix)/` paths.
+  installation. When it starts, the daemon asks the git on `PATH` (`git var`,
+  git 2.42 or later; not macOS's `/usr/bin/git`) where its system
+  configuration and attributes live, such as under Homebrew's or Git for
+  Windows' prefix, and asks again only a minute after git failed to answer
+  or the file it named went away. Without such a git it reads
+  `/etc/gitconfig` (no system configuration on Windows) and
+  `/etc/gitattributes`. `GIT_CONFIG_SYSTEM` names the configuration file
+  instead. Search reads `core.excludesFile` from `GIT_CONFIG_SYSTEM` or
+  `/etc/gitconfig` only, as ripgrep does. ovnfs cannot expand `%(prefix)/`
+  paths.
   Fetches (`apply --branch`, the remote's git mirror) run `git fetch` when git
   is on `PATH`. Without git, ovnfs fetches itself over the same transports,
   finding credential helpers named in configuration on `PATH` or in
