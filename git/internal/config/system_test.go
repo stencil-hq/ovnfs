@@ -13,11 +13,12 @@ import (
 )
 
 // fakeGit makes SystemFile ask answer instead of git, from an empty cache,
-// with later questions asked at once and after wait, and counts the questions.
+// with questions answered at once and asked again after wait, and counts the
+// questions.
 func fakeGit(t *testing.T, wait time.Duration, answer func(string) (string, error)) *int {
 	t.Helper()
 	asked := new(int)
-	oldAsk, oldFiles, oldWait, oldBackground := askGit, systemFiles.m, askAgainAfter, background
+	oldAsk, oldFiles, oldWait, oldBackground, oldFirst := askGit, systemFiles.m, askAgainAfter, background, firstWait
 	askGit = func(name string) (string, error) {
 		*asked++
 		return answer(name)
@@ -25,7 +26,9 @@ func fakeGit(t *testing.T, wait time.Duration, answer func(string) (string, erro
 	systemFiles.m = map[string]*systemFile{}
 	askAgainAfter = wait
 	background = func(ask func()) { ask() }
-	t.Cleanup(func() { askGit, systemFiles.m, askAgainAfter, background = oldAsk, oldFiles, oldWait, oldBackground })
+	t.Cleanup(func() {
+		askGit, systemFiles.m, askAgainAfter, background, firstWait = oldAsk, oldFiles, oldWait, oldBackground, oldFirst
+	})
 	return asked
 }
 
@@ -79,9 +82,12 @@ func TestSystemFileAsksAgainWhenTheFileWent(t *testing.T) {
 		t.Fatal(err)
 	}
 	answer = second
-	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != first || *asked != 2 {
-		t.Fatalf("SystemFile once the file went = %q after %d questions; want %q until git answers, after 2", got, *asked, first)
+	var held []func()
+	background = func(ask func()) { held = append(held, ask) }
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || len(held) != 1 {
+		t.Fatalf("SystemFile once the file went = %q with %d questions held; want the fallback until git answers, 1 held", got, len(held))
 	}
+	held[0]()
 	for range 2 {
 		if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != second || *asked != 2 {
 			t.Fatalf("SystemFile after git answered again = %q after %d questions; want %q after 2", got, *asked, second)
@@ -89,32 +95,72 @@ func TestSystemFileAsksAgainWhenTheFileWent(t *testing.T) {
 	}
 }
 
-// TestSystemFileFallsBackWhenGitWent removes git and the file it named, as an
-// uninstall does, or an upgrade while it swaps git: the fallback serves until
-// git answers again.
-func TestSystemFileFallsBackWhenGitWent(t *testing.T) {
+// TestSystemFileFallsBackWhileGitIsGone removes git and the file it named, as
+// an uninstall does, or an upgrade while it swaps git: the fallback serves
+// until the file is back or git names another.
+func TestSystemFileFallsBackWhileGitIsGone(t *testing.T) {
 	path := file(t, "gitconfig", "")
-	fail := false
+	answer, fail := path, false
 	asked := fakeGit(t, 0, func(string) (string, error) {
 		if fail {
 			return "", errors.New("no git")
 		}
-		return path, nil
+		return answer, nil
 	})
 	SystemFile("GIT_CONFIG_SYSTEM", "fallback")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	fail = true
-	SystemFile("GIT_CONFIG_SYSTEM", "fallback")
-	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" {
-		t.Errorf("SystemFile once git and its file went = %q; want the fallback", got)
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || *asked != 2 {
+		t.Errorf("SystemFile once git and its file went = %q after %d questions; want the fallback after 2", got, *asked)
 	}
-	path = file(t, "reinstalled", "")
-	fail = false
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != path || *asked != 2 {
+		t.Errorf("SystemFile once the file is back = %q after %d questions; want %q after 2", got, *asked, path)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	answer, fail = file(t, "reinstalled", ""), false
 	SystemFile("GIT_CONFIG_SYSTEM", "fallback")
-	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != path || *asked != 4 {
-		t.Errorf("SystemFile once git is back = %q after %d questions; want %q after 4", got, *asked, path)
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != answer || *asked != 3 {
+		t.Errorf("SystemFile once git names another file = %q after %d questions; want %q after 3", got, *asked, answer)
+	}
+}
+
+// TestSystemFileWaitsForGitsFirstAnswer answers in a while: the first call
+// waits for it.
+func TestSystemFileWaitsForGitsFirstAnswer(t *testing.T) {
+	path := file(t, "gitconfig", "")
+	release := make(chan struct{})
+	fakeGit(t, time.Hour, func(string) (string, error) {
+		<-release
+		return path, nil
+	})
+	background = func(ask func()) { go ask() }
+	time.AfterFunc(10*time.Millisecond, func() { close(release) })
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != path {
+		t.Errorf("SystemFile = %q; want %q, git's answer", got, path)
+	}
+}
+
+// TestSystemFileWaitsBrieflyForGit holds git's first answer past the wait: the
+// fallback serves until it arrives.
+func TestSystemFileWaitsBrieflyForGit(t *testing.T) {
+	path := file(t, "gitconfig", "")
+	fakeGit(t, time.Hour, func(string) (string, error) { return path, nil })
+	var held []func()
+	background = func(ask func()) { held = append(held, ask) }
+	firstWait = time.Millisecond
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || len(held) != 1 {
+		t.Fatalf("SystemFile before git answers = %q with %d questions held; want the fallback, 1 held", got, len(held))
+	}
+	held[0]()
+	if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != path || len(held) != 1 {
+		t.Errorf("SystemFile once git answered = %q with %d questions held; want %q, 1 held", got, len(held), path)
 	}
 }
 
@@ -134,16 +180,16 @@ func TestSystemFileTakesOldGitsAnswer(t *testing.T) {
 func TestSystemFileAsksOneAtATime(t *testing.T) {
 	path := file(t, "gitconfig", "")
 	fail := true
-	asked := fakeGit(t, 0, func(string) (string, error) {
+	asked := fakeGit(t, time.Hour, func(string) (string, error) {
 		if fail {
 			return "", errors.New("no git")
 		}
 		return path, nil
 	})
+	SystemFile("GIT_CONFIG_SYSTEM", "fallback")
 	var held []func()
 	background = func(ask func()) { held = append(held, ask) }
-	SystemFile("GIT_CONFIG_SYSTEM", "fallback")
-	fail = false
+	askAgainAfter, fail = 0, false
 	for range 2 {
 		if got := SystemFile("GIT_CONFIG_SYSTEM", "fallback"); got != "fallback" || len(held) != 1 || *asked != 1 {
 			t.Fatalf("SystemFile while a question waits = %q with %d held after %d questions; want the fallback, 1 held, 1 asked", got, len(held), *asked)
