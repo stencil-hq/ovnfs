@@ -52,8 +52,7 @@ func reusesInodes(string) (bool, error) { return true, nil }
 // holdsAttr reports true: every file record holds alternate data streams.
 func holdsAttr(os.FileMode) bool { return true }
 
-// hardLinks reports 1: Windows file information has no link count, so a
-// copy of one hard link of a frozen layer file takes over its identity.
+// hardLinks reports 1: Windows file information has no link count.
 func hardLinks(os.FileInfo) uint64 { return 1 }
 
 // attrStream is the alternate data stream holding attribute a (see modeStream).

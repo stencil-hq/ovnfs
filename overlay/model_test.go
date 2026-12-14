@@ -134,9 +134,6 @@ type mNode struct {
 	// lower is set while the node's data is served by an immutable level
 	// (a frozen layer or the bottom) and was never copied up.
 	lower bool
-	// shared marks a lower file whose frozen-layer host file has several
-	// links, so copying up one name splits it off, see [model.copyUp].
-	shared bool
 }
 
 // model is the reference tree and the host facts it depends on.
@@ -243,24 +240,6 @@ func (m *model) follow(p string) (dir *mNode, name, q string, n *mNode, cls stri
 	return dir, name, q, n, cls
 }
 
-// copyUp models copying name in dir up before a change and returns the node
-// the name then holds. A file of a frozen layer with several host links is
-// copied on its own: the copy gets a new identity and its data, the other
-// names keep the old node (identity_test.go TestHardLinkCopyLeavesIdentity;
-// identity.go `inherited`). Anything else keeps its node.
-func (m *model) copyUp(dir *mNode, name string) *mNode {
-	n := dir.kids[name]
-	if n.kind == mFile && n.lower && n.shared {
-		c := m.newNode(mFile)
-		c.perm, c.data, c.mtime = n.perm, slices.Clone(n.data), n.mtime
-		n.names--
-		dir.kids[name] = c
-		return c
-	}
-	n.lower = false
-	return n
-}
-
 // sortedNames lists a directory node's entries in name order.
 func sortedNames(dir *mNode) []string {
 	out := make([]string, 0, len(dir.kids))
@@ -290,7 +269,7 @@ func (m *model) openFile(p string, flag int, perm os.FileMode) (n *mNode, snap [
 	if cls == "" && write && flag&os.O_CREATE != 0 && flag&os.O_EXCL != 0 {
 		return nil, nil, clExist
 	}
-	dir, name, q, n, cls := m.follow(p)
+	_, _, q, n, cls := m.follow(p)
 	if cls == clUndef || cls == clLoop {
 		return nil, nil, cls
 	}
@@ -319,7 +298,7 @@ func (m *model) openFile(p string, flag int, perm os.FileMode) (n *mNode, snap [
 		if !m.superuser && n.perm&0o200 == 0 {
 			return nil, nil, clAcces
 		}
-		n = m.copyUp(dir, name)
+		n.lower = false
 		if flag&os.O_TRUNC != 0 {
 			n.data, n.mtime = nil, time.Time{}
 		}
@@ -416,7 +395,7 @@ func (m *model) link(src, dst string) string {
 	if src == "" || dst == "" {
 		return clPerm
 	}
-	sdir, sname, n, cls := m.walk(src)
+	_, _, n, cls := m.walk(src)
 	if cls != "" {
 		return cls
 	}
@@ -438,7 +417,7 @@ func (m *model) link(src, dst string) string {
 		return dcls
 	}
 	// The source is copied up before the destination's parent is checked.
-	n = m.copyUp(sdir, sname)
+	n.lower = false
 	if dcls != "" {
 		return dcls
 	}
@@ -488,7 +467,7 @@ func (m *model) rename(src, dst string) string {
 	}
 	// The source is copied up, a directory without its tree (it redirects
 	// there instead), before the destination's parent is checked.
-	n = m.copyUp(sdir, sname)
+	n.lower = false
 	if pcls != "" {
 		return pcls
 	}
@@ -505,16 +484,14 @@ func (m *model) rename(src, dst string) string {
 // chmod models Chmod of a file or directory. Symlink modes are host-defined
 // (Linux refuses lchmod), so chmod of a symlink is not modeled.
 func (m *model) chmod(p string, perm os.FileMode) string {
-	dir, name, n, cls := m.walk(p)
+	_, _, n, cls := m.walk(p)
 	if cls != "" {
 		return cls
 	}
 	if n.kind == mLink {
 		return clUndef
 	}
-	if dir != nil {
-		n = m.copyUp(dir, name)
-	}
+	n.lower = false
 	n.perm = perm & modeBits
 	return ""
 }
@@ -522,13 +499,11 @@ func (m *model) chmod(p string, perm os.FileMode) string {
 // chtimes models Chtimes, which sets a symlink's own times
 // (overlay.go `Chtimes`).
 func (m *model) chtimes(p string, t time.Time) string {
-	dir, name, n, cls := m.walk(p)
+	_, _, n, cls := m.walk(p)
 	if cls != "" {
 		return cls
 	}
-	if dir != nil {
-		n = m.copyUp(dir, name)
-	}
+	n.lower = false
 	n.mtime = t
 	return ""
 }
@@ -580,14 +555,10 @@ func (n *mNode) truncate(size int64) {
 }
 
 // freeze models freezing the upper into a layer: every visible node is
-// served by an immutable level again, and an upper file with several names
-// becomes a frozen file with several host links.
+// served by an immutable level again, with hard links still sharing one node.
 func (m *model) freeze() {
 	var walk func(n *mNode)
 	walk = func(n *mNode) {
-		if n.kind == mFile && !n.lower && n.names > 1 {
-			n.shared = true
-		}
 		n.lower = true
 		for _, kid := range n.kids {
 			walk(kid)

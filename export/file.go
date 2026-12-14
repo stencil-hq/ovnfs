@@ -97,8 +97,8 @@ func (f *routerFile) current(op string, s *checkout.Session) error {
 		s.Done()
 		return err
 	}
-	// Copying up one frozen hard-link name can give it a fresh identity.
-	// A descriptor of the shared inode must not start writing the new one.
+	// A replacement between Locate and OpenFile must not receive writes
+	// intended for the old descriptor.
 	if f.identity != 0 && identityOf(next) != f.identity {
 		next.Close()
 		s.Done()

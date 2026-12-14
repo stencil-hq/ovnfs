@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -835,14 +834,6 @@ retry:
 	if p == "" || reserved(p) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.EPERM}
 	}
-	// startMem makes p an empty memory file with identity id (0: a new
-	// one); nil means disk.
-	startMem := func(mode os.FileMode, id ident.ID) *memFile {
-		if f.mem == nil {
-			return nil
-		}
-		return f.addMem(p, mode, time.Now(), nil, id)
-	}
 	creating := err != nil
 	if err == nil {
 		if m := f.files[p]; m != nil {
@@ -862,39 +853,8 @@ retry:
 					return nil, err
 				}
 			}
-			if info.Mode().IsRegular() && flag&os.O_TRUNC != 0 {
-				if err := f.ensureDir(parent(p)); err != nil {
-					return nil, err
-				}
-				// The replacement keeps the identity of the file it truncates.
-				id := f.inherit(s, p, info)
-				if m := startMem(info.Mode().Perm(), id); m != nil {
-					return f.openMem(m, original, flag)
-				}
-				err := f.preserveDirTime(parent(p), func() error {
-					fh, err := os.OpenFile(f.up(p), os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
-					if err != nil {
-						return err
-					}
-					if err := fh.Chmod(info.Mode().Perm()); err != nil {
-						fh.Close()
-						return err
-					}
-					if err := fh.Close(); err != nil {
-						return err
-					}
-					if err := f.ids.persist(f.up(p), id); err != nil {
-						return err
-					}
-					return keepMode(f.up(p), info.Mode())
-				})
-				if err != nil {
-					return nil, err
-				}
-				if err := f.refresh(p); err != nil {
-					return nil, err
-				}
-			} else if s.layer == nil && info.Mode().IsRegular() {
+			truncate := info.Mode().IsRegular() && flag&os.O_TRUNC != 0
+			if s.layer == nil && info.Mode().IsRegular() && !truncate {
 				changed, err := f.copyUpBottomForOpen(p, s.path, info)
 				if err != nil {
 					return nil, err
@@ -902,12 +862,10 @@ retry:
 				if changed {
 					goto retry
 				}
-				if m := f.files[p]; m != nil {
-					return f.openMem(m, original, flag)
-				}
-			} else if err := f.copyUp(p); err != nil {
+			} else if err := f.copyLower(s, p, info, truncate); err != nil {
 				return nil, err
-			} else if m := f.files[p]; m != nil {
+			}
+			if m := f.files[p]; m != nil {
 				return f.openMem(m, original, flag)
 			}
 		}
@@ -927,12 +885,14 @@ retry:
 		if err := f.ensureDir(parent(p)); err != nil {
 			return nil, err
 		}
-		if m := startMem(perm&memModeBits&^umask, 0); m != nil {
-			// A new name changes the parent like a host create; the creating open skips the permission check.
-			if err := f.touchDir(parent(p), false); err != nil {
-				return nil, err
+		if f.mem != nil {
+			if m := f.addMem(p, perm&memModeBits&^umask, time.Now(), nil, 0); m != nil {
+				// A new name changes the parent like a host create; the creating open skips the permission check.
+				if err := f.touchDir(parent(p), false); err != nil {
+					return nil, err
+				}
+				return f.newHandle(m, original, flag), nil
 			}
-			return f.newHandle(m, original, flag), nil
 		}
 	}
 	if op := f.queuedOn(p); op != nil {
@@ -2099,36 +2059,127 @@ func (f *FS) copyUp(p string) error {
 	if s.upper {
 		return nil
 	}
+	return f.copyLower(s, p, info, false)
+}
+
+// copyLower copies the immutable entry at p into the upper, without reading
+// its data for a truncating open. All visible names of a frozen regular file
+// move together: a freeze changes the backing, not the hard-link group.
+func (f *FS) copyLower(s source, p string, info os.FileInfo, truncate bool) error {
 	if info.IsDir() {
 		return f.ensureDir(p)
 	}
 	if err := f.ensureDir(parent(p)); err != nil {
 		return err
 	}
-	if ok, err := f.copyUpMem(s, p, info); ok || err != nil {
+	aliases := f.frozenAliases(s, info)
+	for _, q := range aliases {
+		if err := f.ensureDir(parent(q)); err != nil {
+			return err
+		}
+	}
+	if ok, err := f.copyUpMem(s, p, info, truncate); ok {
+		for _, q := range aliases {
+			f.addMemAlias(f.files[p], q)
+		}
+		return nil
+	} else if err != nil {
 		return err
 	}
-	f.tmpSeq++
-	tmp := filepath.Join(f.work, strconv.FormatUint(f.tmpSeq, 36))
+
+	if truncate && len(aliases) == 0 {
+		// A single empty file can be created directly at its final name.
+		id := f.inherit(s, p, info)
+		if err := f.preserveDirTime(parent(p), func() error {
+			return f.createTruncated(f.up(p), info.Mode(), id)
+		}); err != nil {
+			return err
+		}
+		return f.refresh(p)
+	}
+	tmp := f.stagingName()
 	defer f.ids.discard(tmp)
-	if s.layer != nil {
-		err = s.layer.copyTo(s.path, tmp, info)
+	var err error
+	if truncate {
+		err = f.createTruncated(tmp, info.Mode(), f.inherit(s, p, info))
 	} else {
-		err = f.bottom.CopyTo(s.path, tmp)
-	}
-	if err == nil {
-		err = f.ids.persist(tmp, f.inherit(s, p, info))
-	}
-	if err == nil && info.Mode()&os.ModeSymlink == 0 {
-		err = keepMode(tmp, info.Mode())
+		if s.layer != nil {
+			err = s.layer.copyTo(s.path, tmp, info)
+		} else {
+			err = f.bottom.CopyTo(s.path, tmp)
+		}
+		if err == nil {
+			err = f.ids.persist(tmp, f.inherit(s, p, info))
+		}
+		if err == nil && info.Mode()&os.ModeSymlink == 0 {
+			err = keepMode(tmp, info.Mode())
+		}
 	}
 	if err != nil {
 		return err
 	}
-	if err := f.preserveDirTime(parent(p), func() error { return hostfile.Rename(tmp, f.up(p)) }); err != nil {
+	return f.installCopy(tmp, p, aliases)
+}
+
+// createTruncated creates an empty replacement with the lower file's identity.
+func (f *FS) createTruncated(real string, mode os.FileMode, id ident.ID) error {
+	fh, err := os.OpenFile(real, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode.Perm())
+	if err != nil {
 		return err
 	}
-	return f.refresh(p)
+	if err := errors.Join(fh.Chmod(mode.Perm()), fh.Close()); err != nil {
+		return err
+	}
+	if err := f.ids.persist(real, id); err != nil {
+		return err
+	}
+	return keepMode(real, mode)
+}
+
+// installCopy links the staged inode into the other visible names before
+// moving it to p. Publish the group in the index only once every name is in
+// place; on failure leave the lower names serving the original file.
+func (f *FS) installCopy(tmp, p string, aliases []string) (err error) {
+	linked := 0
+	moved := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		if moved {
+			err = errors.Join(err, f.preserveDirTime(parent(p), func() error { return hostfile.Rename(f.up(p), tmp) }))
+		}
+		for _, q := range aliases[:linked] {
+			err = errors.Join(err, f.preserveDirTime(parent(q), func() error { return hostfile.Remove(f.up(q)) }))
+		}
+	}()
+	for _, q := range aliases {
+		if err := f.preserveDirTime(parent(q), func() error {
+			if err := os.Link(tmp, f.up(q)); err != nil {
+				return err
+			}
+			linked++
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if err := f.preserveDirTime(parent(p), func() error {
+		err := hostfile.Rename(tmp, f.up(p))
+		moved = err == nil
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := f.refresh(p); err != nil {
+		return err
+	}
+	for _, q := range aliases {
+		info := aliasInfo{FileInfo: f.index.entries[p].Info, name: path.Base(q)}
+		f.setInfo(q, info)
+		f.track(q, info)
+	}
+	return nil
 }
 
 // upperInfo returns an indexed upper entry's metadata. Every change made
