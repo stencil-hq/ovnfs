@@ -429,7 +429,30 @@ func (b *Base) sourceInfo(p string, n uint32, current os.FileInfo) (os.FileInfo,
 	if current != nil && b.unchanged(p, current, mode, captured) {
 		return hostInfo{FileInfo: current, id: captureID(n)}, true
 	}
-	return capturedInfo{name: path.Base(p), mode: mode, size: captured.Size, mtime: presentedMtime(captured, b.meta.ForkTime), id: captureID(n)}, false
+	return capturedInfo{name: path.Base(p), mode: mode, size: b.capturedSize(p, n, captured), mtime: presentedMtime(captured, b.meta.ForkTime), id: captureID(n)}, false
+}
+
+// capturedSize is the length of the content capturedFile serves for source
+// leaf p, index node n, once the folder's file no longer matches the capture.
+// It is the captured size unless the capture paired that stat data with a blob
+// of another length, as captures taken without git's system config did for
+// files core.autocrlf converts: presenting the captured size would pad the blob
+// with NULs past its end. The blob's size is looked up once per node; until it
+// can be, the captured size stands. An LFS pointer's capture records its
+// object's size.
+func (b *Base) capturedSize(p string, n uint32, captured source.Info) int64 {
+	if b.index.lfs(n) {
+		return captured.Size
+	}
+	if size, ok := b.contentSizes.Load(n); ok {
+		return size.(int64)
+	}
+	size, err := b.blobSize(p, b.index.oid(n))
+	if err != nil {
+		return captured.Size
+	}
+	b.contentSizes.Store(n, size)
+	return size
 }
 
 // presentedMtime is the mtime of a source file served from its capture: the

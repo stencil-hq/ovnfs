@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/stencil-hq/ovnfs/internal/gitsys"
 	"github.com/stencil-hq/ovnfs/internal/search/fsys"
 	"github.com/stencil-hq/ovnfs/internal/search/pattern"
 )
@@ -462,7 +463,8 @@ func (ig *ignorer) globalPath(rel string, buf *[]byte) string {
 
 // globalExcludes loads git's global excludes file the way the ignore crate
 // locates it: core.excludesFile from $GIT_CONFIG_GLOBAL, ~/.gitconfig,
-// $XDG_CONFIG_HOME/git/config, then $GIT_CONFIG_SYSTEM or /etc/gitconfig,
+// $XDG_CONFIG_HOME/git/config, then $GIT_CONFIG_SYSTEM or the system gitconfig
+// of the git on PATH (gitsys.ConfigFile),
 // falling back to $XDG_CONFIG_HOME/git/ignore.
 // Config and excludes files are host paths read through s into *buf (see
 // Options.Config), so a provider filesystem answers for them like for
@@ -504,8 +506,8 @@ func globalExcludesPath(read func(string) ([]byte, bool)) string {
 	}
 	if p := os.Getenv("GIT_CONFIG_SYSTEM"); p != "" {
 		configs = append(configs, p)
-	} else {
-		configs = append(configs, "/etc/gitconfig")
+	} else if p := gitsys.ConfigFile(os.LookupEnv); p != "" {
+		configs = append(configs, p)
 	}
 	for _, config := range configs {
 		data, ok := read(config)
