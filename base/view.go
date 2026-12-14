@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +24,7 @@ import (
 )
 
 // bottom serves a local base to the overlay without copying anything. A source
-// file is the folder's file while its size, mtime and inode still match the
+// file is the folder's file while its size, times and inode still match the
 // capture, and the captured blob once they do not; a source directory lists
 // the captured names, plus the cache and local roots c shows. c, the
 // checkout's cache snapshot (see [Caches]), fixes everything at or below
@@ -40,6 +41,7 @@ type entry struct {
 	// host is the folder's file serving a source path or a path at or below a
 	// cache root; "" for captured content and snapshot entries.
 	host     string
+	ctime    int64 // captured change time of a source file served from host
 	info     os.FileInfo
 	n        uint32      // its index node, for a source path; its root's otherwise
 	snapshot bool        // the cache snapshot's copy of a local root serves it
@@ -244,10 +246,11 @@ func (v bottom) OpenInfo(p string) (overlay.Content, os.FileInfo, error) {
 	if e.host != "" {
 		f, err := hostfile.Open(e.host)
 		if err == nil {
-			// Between lstat and open the folder may have changed; the open
-			// file must be the inode that matched.
-			if opened, statErr := f.Stat(); statErr == nil && os.SameFile(e.info.(hostInfo).FileInfo, opened) && opened.Size() == e.info.Size() && opened.ModTime().Equal(e.info.ModTime()) {
-				return &sourceFile{b: b, path: p, node: e.n, host: f, info: opened}, e.info, nil
+			// Between lstat and open the folder may have changed the file
+			// in place or replaced it with another inode.
+			s := &sourceFile{b: b, path: p, node: e.n, host: f, info: e.info.(hostInfo).FileInfo, ctime: e.ctime}
+			if opened, statErr := f.Stat(); statErr == nil && os.SameFile(s.info, opened) && s.matches(opened) {
+				return s, e.info, nil
 			}
 			f.Close()
 		}
@@ -383,11 +386,11 @@ func (v bottom) resolve(p string) (entry, error) {
 	if root == "" {
 		host := b.lower(p)
 		current, _ := hostfile.Lstat(host)
-		info, unchanged := b.sourceInfo(p, n, current)
-		if !unchanged {
+		info, ctime := b.sourceInfo(p, n, current)
+		if ctime == 0 {
 			host = ""
 		}
-		return entry{host: host, info: info, n: n}, nil
+		return entry{host: host, info: info, n: n, ctime: ctime}, nil
 	}
 	return v.below(p, root, n, class, false)
 }
@@ -411,25 +414,29 @@ func (v bottom) below(p, root string, n uint32, class rules.Class, listing bool)
 }
 
 // sourceInfo selects current or captured metadata of source path p, index
-// node n, after a stat or bulk listing, and reports whether the folder's
-// entry serves p. Either carries p's Capture identity.
-func (b *Base) sourceInfo(p string, n uint32, current os.FileInfo) (os.FileInfo, bool) {
+// node n, after a stat or bulk listing. Either carries p's Capture identity.
+// A nonzero change time lets the folder serve the file's content too.
+func (b *Base) sourceInfo(p string, n uint32, current os.FileInfo) (os.FileInfo, int64) {
 	mode := b.index.fileMode(n)
 	if mode.IsDir() {
 		if current != nil && current.IsDir() {
-			return hostInfo{FileInfo: current, id: captureID(n)}, true
+			return hostInfo{FileInfo: current, id: captureID(n)}, 0
 		}
 		name := path.Base(p)
 		if p == "" {
 			name = "/"
 		}
-		return capturedInfo{name: name, mode: mode, mtime: b.meta.ForkTime, id: captureID(n)}, false
+		return capturedInfo{name: name, mode: mode, mtime: b.meta.ForkTime, id: captureID(n)}, 0
 	}
 	captured, _ := b.index.info(n)
-	if current != nil && b.unchanged(p, current, mode, captured) {
-		return hostInfo{FileInfo: current, id: captureID(n)}, true
+	if captured.Ctime != 0 {
+		// The git mode alone distinguishes only executable from non-executable.
+		mode = mode.Type() | captured.Perm
+		if current != nil && b.unchanged(p, current, mode, captured) {
+			return hostInfo{FileInfo: current, id: captureID(n)}, captured.Ctime
+		}
 	}
-	return capturedInfo{name: path.Base(p), mode: mode, size: captured.Size, mtime: presentedMtime(captured, b.meta.ForkTime), id: captureID(n)}, false
+	return capturedInfo{name: path.Base(p), mode: mode, size: captured.Size, mtime: presentedMtime(captured, b.meta.ForkTime), id: captureID(n)}, 0
 }
 
 // presentedMtime is the mtime of a source file served from its capture: the
@@ -441,18 +448,24 @@ func presentedMtime(captured source.Info, fork time.Time) time.Time {
 	return captured.Mtime
 }
 
-// unchanged reports a folder entry that still is the captured file: same type,
-// size, mtime and inode. The inode check keeps a swapped-in lookalike (an
-// ancestor directory replaced by a copy) from being served as captured content.
+// unchanged reports a folder entry that still is the captured file. An
+// inode check rejects replacements, a change-time check edits in place
+// even when the writer has restored the mtime.
 func (b *Base) unchanged(p string, current os.FileInfo, mode os.FileMode, captured source.Info) bool {
-	if current.Mode().Type() != mode.Type() || current.Size() != captured.Size || !current.ModTime().Equal(captured.Mtime) {
-		return false
-	}
-	if captured.Ino == 0 {
+	if captured.Ino == 0 || current.Mode().Type() != mode.Type() || current.Mode().Perm() != captured.Perm ||
+		current.Size() != captured.Size || !current.ModTime().Equal(captured.Mtime) {
 		return false
 	}
 	_, ino, err := fileIdentity(current, b.meta.Dir, p)
-	return err == nil && ino == captured.Ino
+	if err != nil || ino != captured.Ino {
+		return false
+	}
+	var host string
+	if runtime.GOOS == "windows" {
+		host = b.lower(p)
+	}
+	changed, err := fsys.ChangeTime(host, current)
+	return err == nil && changed == captured.Ctime
 }
 
 // blobFile serves a source file's captured content: cached bytes, the stored

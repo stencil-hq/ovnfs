@@ -123,9 +123,10 @@ a crash forgets the writes since.
 Repeated ordinary `new` captures share an existing base when a fresh,
 stat-cache-backed capture matches its tree, file/directory metadata, rules,
 manifest lock and git HEAD/index/config/refs. The metadata (full mode, mtime,
-size and inode of every walked entry) is hashed as the capture walks, so the
-check costs no second pass over the folder. Private git directories remain
-independent. Revision/take captures, nested repositories, linked worktrees,
+size and inode of every walked entry, and change time for files and links)
+is hashed as the capture walks, so the check costs no second pass over the
+folder. Private git directories remain independent. Revision/take captures,
+nested repositories, linked worktrees,
 busy repositories and captures whose identity cannot be proved are not reused.
 Nor is a capture with a nested repository whose git directory lies outside the
 folder, where the watcher would miss its commits.

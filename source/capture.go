@@ -38,16 +38,19 @@ type Options struct {
 }
 
 // Info is what a capture remembers about one file or symlink, whatever its class.
-// A source file whose size, mtime and inode still match is served from the folder.
+// A source file can be served from the folder only while its stat data,
+// including the change time, still match.
 type Info struct {
-	Mtime time.Time `json:"m"`
-	Size  int64     `json:"s"`
-	Ino   uint64    `json:"i,omitempty"`
+	Mtime time.Time   `json:"m"`
+	Size  int64       `json:"s"`
+	Ino   uint64      `json:"i,omitempty"`
+	Ctime int64       `json:"c,omitempty"` // Unix nanoseconds; zero when unavailable
+	Perm  os.FileMode `json:"p,omitempty"` // folder permissions, retained with Ctime
 }
 
 // infoOf records a path's stat data.
 func infoOf(info os.FileInfo, key fileKey, size int64) Info {
-	return Info{Mtime: info.ModTime(), Size: size, Ino: key.ino}
+	return Info{Mtime: info.ModTime(), Size: size, Ino: key.ino, Ctime: key.ctime, Perm: info.Mode().Perm()}
 }
 
 // Result is the frozen description of a source folder.
