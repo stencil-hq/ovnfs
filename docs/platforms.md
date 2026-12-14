@@ -167,7 +167,8 @@ checkout on its mount.
 On macOS a daemon that exits leaving its NFS mount in place, as after
 `kill -9` or a crash, comes back by itself: a guardian process each daemon
 starts once it has mounted waits a few seconds for another daemon (`restart`
-starts one), then starts one with the same state and mount and logs
+starts one). If none appears or the replacement dies loading its state, the
+guardian starts one with the same state and mount and logs
 `ovnfs pid N exited leaving MOUNT mounted` to `serve.log`. The new daemon
 reattaches the mount, waiting requests complete, and with nothing to serve it
 later unmounts after `--idle-exit`. `stop`, `restart` and an idle exit start

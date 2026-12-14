@@ -17,6 +17,7 @@ import (
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
 	"github.com/stencil-hq/ovnfs/internal/ident"
 	"github.com/stencil-hq/ovnfs/internal/lowprio"
+	"github.com/stencil-hq/ovnfs/internal/mapped"
 	"github.com/stencil-hq/ovnfs/internal/search/fsys"
 	"github.com/stencil-hq/ovnfs/rules"
 )
@@ -40,6 +41,7 @@ type heldEntry struct {
 	sum   [sumSize]byte
 	// answered is the change time the record last answered at.
 	answered int64
+	offset   int64 // line in heldFile, for forgetting a previously returned entry
 }
 
 // heldEntryOf describes the non-directory entry info, which must carry an
@@ -124,33 +126,74 @@ type heldReport struct {
 // reaches it is not recorded: the view answers for it as it did before. The
 // record is kept in [heldFile] with the snapshot.
 type heldRecord struct {
-	mu    sync.RWMutex
-	files map[string]heldEntry
+	mu    sync.Mutex
+	dir   string
+	data  *mapped.File // immutable after the walk
+	index heldIndex
+	lazy  bool // reopened: index only on first use
+	scan  bool // unable to keep a temporary index
+	// During a walk the index points into the growing temporary file.
+	out  *os.File
+	buf  *bufio.Writer
+	size int64
+
+	answers   map[string]heldEntry // recent change times; always safe to recheck
+	forgotten map[int64]struct{}   // offsets, only for entries actually lost
 }
 
-// get returns the record's entry for p.
 func (r *heldRecord) get(p string) (heldEntry, bool) {
-	r.mu.RLock()
-	e, ok := r.files[p]
-	r.mu.RUnlock()
-	return e, ok
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lookup(p)
 }
 
-// put records p as e.
+func (r *heldRecord) lookup(p string) (heldEntry, bool) {
+	if e, ok := r.answers[p]; ok {
+		return e, true
+	}
+	if r.lazy {
+		r.lazy = false
+		r.indexed(r.index.load(r.dir, r.data.Reader(0)))
+	}
+	var e heldEntry
+	var ok bool
+	if r.scan {
+		e, ok = r.search(p)
+	} else {
+		e, ok = r.index.find(r, p)
+	}
+	_, gone := r.forgotten[e.offset]
+	return e, ok && !gone
+}
+
+// put remembers a verified answer. Eviction only costs a later checksum.
+// A verification racing forget must not bring the file back.
 func (r *heldRecord) put(p string, e heldEntry) {
 	r.mu.Lock()
-	if r.files == nil {
-		r.files = make(map[string]heldEntry)
+	defer r.mu.Unlock()
+	if _, gone := r.forgotten[e.offset]; gone {
+		return
 	}
-	r.files[p] = e
-	r.mu.Unlock()
+	if r.answers == nil {
+		r.answers = make(map[string]heldEntry)
+	} else if len(r.answers) >= 1024 {
+		clear(r.answers)
+	}
+	r.answers[p] = e
 }
 
-// forget ends the record of p, if any.
+// forget ends the record of p, if any. Negative lookups of names never
+// recorded must not accumulate.
 func (r *heldRecord) forget(p string) {
 	r.mu.Lock()
-	delete(r.files, p)
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	if e, ok := r.lookup(p); ok {
+		delete(r.answers, p)
+		if r.forgotten == nil {
+			r.forgotten = make(map[int64]struct{})
+		}
+		r.forgotten[e.offset] = struct{}{}
+	}
 }
 
 // held reports whether the record answers for the folder's entry that info,
@@ -199,35 +242,27 @@ func (c *Caches) held(p, host string, info os.FileInfo, file *os.File) bool {
 	return true
 }
 
-// hold records the file at host, view path p, which info describes and the
-// fence shows: with the sum of its bytes as they are now, before the fence.
+// hold returns the record for the file the fence shows at host, view path p,
+// with the sum of its bytes as they are now, before the fence.
 // The sum is from's, an earlier snapshot's record, where from's fence still
 // shows the file and from recorded it as the same entry: the file has not
 // changed since from's walk summed it, which began past from's fence.
 // Relinked or rewritten since, it is summed again.
-func (c *Caches) hold(p, host string, info os.FileInfo, from *Caches) {
+func (c *Caches) hold(p, host string, info os.FileInfo, from *Caches) (heldEntry, bool) {
 	e, ok := heldEntryOf(info)
-	if !ok {
-		return
+	if !ok || e.typ != 0 {
+		// No bytes to sum for a special file: opening a FIFO would wait for a writer.
+		return e, ok
 	}
-	if old, there := c.heldFiles.get(p); there && old.same(e) && old.sum != [sumSize]byte{} {
-		return
-	}
-	if from != nil {
-		if old, there := from.heldFiles.get(p); there && old.same(e) && from.fence.shows(host, info) {
+	if from != nil && from.fence.shows(host, info) {
+		if old, there := from.heldFiles.get(p); there && old.same(e) {
 			e.sum = old.sum
-			c.heldFiles.put(p, e)
-			return
+			return e, true
 		}
-	}
-	if e.typ != 0 {
-		// No bytes to sum: opening a FIFO would wait for a writer.
-		c.heldFiles.put(p, e)
-		return
 	}
 	file, err := hostfile.Open(host)
 	if err != nil {
-		return
+		return e, false
 	}
 	e.sum, err = sumOf(file, e)
 	// The bytes are the fence's only once they are read and the file still
@@ -239,10 +274,7 @@ func (c *Caches) hold(p, host string, info os.FileInfo, from *Caches) {
 		}
 	}
 	file.Close()
-	if err != nil {
-		return
-	}
-	c.heldFiles.put(p, e)
+	return e, err == nil
 }
 
 // Walks of the cache roots share two slots across all bases, so a burst of
@@ -270,6 +302,19 @@ func (c *Caches) walk(b *Base) {
 	from := b.walkedBefore(c)
 	runtime.LockOSThread()
 	lowprio.Thread()
+	if len(b.fencedRoots) == 0 || c.fence.at == 0 {
+		return
+	}
+	if err := c.heldFiles.begin(c.dir); err != nil {
+		b.fault("starting cache record: " + err.Error())
+		return
+	}
+	keep := false
+	defer func() {
+		if err := c.heldFiles.finish(keep); err != nil {
+			b.fault("saving cache record: " + err.Error())
+		}
+	}()
 	prefix := ""
 	for _, root := range b.cacheRoots {
 		if prefix != "" && strings.HasPrefix(root, prefix+"/") {
@@ -286,9 +331,7 @@ func (c *Caches) walk(b *Base) {
 		}
 		prefix = root
 	}
-	if !c.stopping(b) {
-		c.keep()
-	}
+	keep = !c.stopping(b)
 }
 
 // stopping reports whether the snapshot's walk is to end early: the base no
@@ -347,66 +390,169 @@ func (c *Caches) walkDir(b *Base, p string, from *Caches) bool {
 			return true
 		}
 		if c.fence.shows("", info) {
-			c.hold(p+"/"+info.Name(), b.lower(p)+"/"+info.Name(), info, from)
+			child := p + "/" + info.Name()
+			if entry, ok := c.hold(child, b.lower(p)+"/"+info.Name(), info, from); ok {
+				if err := c.heldFiles.append(child, entry); err != nil {
+					b.fault("writing cache record: " + err.Error())
+					return true
+				}
+			}
 		}
 	}
 	return false
 }
 
-// keep writes the record below the snapshot's directory, replacing any earlier one.
-func (c *Caches) keep() {
-	f, err := os.Create(filepath.Join(c.dir, heldFile+".tmp"))
+// begin streams the walk into a private file. Only a complete walk publishes
+// it, but lookups can already use the lines written so far.
+func (r *heldRecord) begin(dir string) error {
+	f, err := os.Create(filepath.Join(dir, heldFile+".tmp"))
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.dir, r.out, r.buf = dir, f, bufio.NewWriter(f)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *heldRecord) append(p string, e heldEntry) error {
+	line, err := json.Marshal(heldReport{Path: p, Ino: e.ino, Size: e.size, Mtime: e.mtime, Type: e.typ, Sum: hex.EncodeToString(e.sum[:])})
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, err := r.buf.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	if !r.scan {
+		r.indexed(r.index.add(r.dir, uint32(pathHash(p)), r.size, len(line)))
+	}
+	r.size += int64(len(line)) + 1
+	return nil
+}
+
+func (r *heldRecord) finish(keep bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tmp, name := r.out.Name(), filepath.Join(r.dir, heldFile)
+	var err error
+	if keep {
+		err = r.buf.Flush()
+	}
+	if closeErr := r.out.Close(); err == nil {
+		err = closeErr
+	}
+	r.out, r.buf = nil, nil
+	if err == nil && keep {
+		err = os.Rename(tmp, name)
+	}
+	if err != nil || !keep {
+		os.Remove(tmp)
+		r.index.close()
+		r.scan = false
+		return err
+	}
+	if r.size != 0 {
+		r.data, err = mapped.Open(name)
+		if err != nil {
+			r.index.close()
+			r.scan = false
+			return err
+		}
+		if !r.scan {
+			r.indexed(r.index.seal(r.dir))
+		}
+	}
+	return nil
+}
+
+// heldLoad opens only the mapping. A restart need not read even one line of
+// a cache snapshot that has no readers.
+func (c *Caches) heldLoad() {
+	data, err := mapped.Open(filepath.Join(c.dir, heldFile))
 	if err != nil {
 		return
 	}
-	w := bufio.NewWriter(f)
-	c.heldFiles.mu.RLock()
-	err = nil
-	for p, e := range c.heldFiles.files {
-		data, _ := json.Marshal(heldReport{Path: p, Ino: e.ino, Size: e.size, Mtime: e.mtime, Type: e.typ, Sum: hex.EncodeToString(e.sum[:]), Answered: e.answered})
-		if _, err = w.Write(append(data, '\n')); err != nil {
-			break
-		}
+	if data.Size() == 0 {
+		data.Close()
+		return
 	}
-	c.heldFiles.mu.RUnlock()
-	if err == nil {
-		err = w.Flush()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(filepath.Join(c.dir, heldFile+".tmp"), filepath.Join(c.dir, heldFile))
-	}
+	c.heldFiles.dir, c.heldFiles.data, c.heldFiles.lazy = c.dir, data, true
+}
+
+// A scratch file failure leaves the underlying record usable by search.
+func (r *heldRecord) indexed(err error) {
 	if err != nil {
-		os.Remove(filepath.Join(c.dir, heldFile+".tmp"))
+		r.index.close()
+		r.scan = true
 	}
 }
 
-// heldLoad reads the record the snapshot's walk kept; none is an empty record.
-func (c *Caches) heldLoad() {
-	f, err := os.Open(filepath.Join(c.dir, heldFile))
+func (r *heldRecord) close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.index.close()
+	if r.data != nil {
+		r.data.Close()
+		r.data = nil
+	}
+	r.lazy, r.scan = false, false
+	r.answers, r.forgotten = nil, nil
+}
+
+func (r *heldRecord) read(off, length int64, p string) (heldEntry, bool) {
+	var line []byte
+	var err error
+	if r.data != nil {
+		line, err = r.data.Slice(off, length)
+	} else {
+		if r.buf.Flush() != nil {
+			return heldEntry{}, false
+		}
+		line = make([]byte, length)
+		_, err = r.out.ReadAt(line, off)
+	}
 	if err != nil {
-		return
+		return heldEntry{}, false
 	}
-	defer f.Close()
-	files := make(map[string]heldEntry)
-	s := bufio.NewScanner(f)
-	s.Buffer(make([]byte, 64*1024), 1<<20)
-	for s.Scan() {
-		var r heldReport
-		if json.Unmarshal(s.Bytes(), &r) != nil {
-			continue
-		}
-		e := heldEntry{ino: r.Ino, size: r.Size, mtime: r.Mtime, typ: r.Type, answered: r.Answered}
-		if _, err := hex.Decode(e.sum[:], []byte(r.Sum)); err != nil {
-			continue
-		}
-		files[r.Path] = e
+	return decodeHeld(line, p, off)
+}
+
+func decodeHeld(line []byte, p string, off int64) (heldEntry, bool) {
+	var h heldReport
+	if json.Unmarshal(line, &h) != nil || h.Path != p || len(h.Sum) != 2*sumSize {
+		return heldEntry{}, false
 	}
-	c.heldFiles.mu.Lock()
-	c.heldFiles.files = files
-	c.heldFiles.mu.Unlock()
+	e := heldEntry{ino: h.Ino, size: h.Size, mtime: h.Mtime, typ: h.Type, answered: h.Answered, offset: off}
+	_, err := hex.Decode(e.sum[:], []byte(h.Sum))
+	return e, err == nil
+}
+
+// search preserves the fence's answers even if a scratch index cannot be
+// written, for example when the volume is full.
+func (r *heldRecord) search(p string) (heldEntry, bool) {
+	var data io.Reader
+	if r.data != nil {
+		data = r.data.Reader(0)
+	} else {
+		if r.buf.Flush() != nil {
+			return heldEntry{}, false
+		}
+		data = io.NewSectionReader(r.out, 0, r.size)
+	}
+	h := uint32(pathHash(p))
+	var e heldEntry
+	var ok bool
+	_ = scanHeld(data, func(tag uint32, off int64, line []byte) error {
+		if tag == h {
+			if e, ok = decodeHeld(line, p, off); ok {
+				return io.EOF
+			}
+		}
+		return nil
+	})
+	return e, ok
 }
 
 // forget ends the record of the file at view path p, which the view answered

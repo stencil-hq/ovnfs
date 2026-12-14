@@ -239,9 +239,11 @@ A macOS daemon that has mounted NFS spawns `ovnfs guard PID` in a session of
 its own, which waits for the daemon's exit with a kqueue `NOTE_EXIT` filter.
 If the mount is gone (`stop`, idle exit) it exits. Otherwise it waits three
 seconds for another daemon to listen on the admin socket, then for the start
-lock, which `restart` holds until its new daemon answers; with still no daemon
-it starts one as an auto-starting client does, logging the dead PID, and the
-new daemon reattaches the mount. It records the time in `STATE/guard-restart`
+lock, which `restart` holds until its new daemon answers. If it finds a daemon
+it waits for the hello that confirms the mount is served. If the load fails
+or no daemon appears, it starts one as an auto-starting client does, logging
+the dead PID, and the new daemon reattaches the mount. It records the time
+in `STATE/guard-restart`
 and restarts no daemon there within five minutes of the last restart. It never
 unmounts. Tune trials pass `--no-guard`, since tune detaches their mounts itself.
 A starting daemon opens its admin socket before it loads its state, which
@@ -457,9 +459,11 @@ Such a file would leave every open checkout although its bytes are the ones
 the fence showed. So a snapshot keeps a record of the files it showed
 (`base/held.go`, file `held`): the inode, type, size, mtime and a sum of the
 bytes of each, taken once by a low-priority walk of the cache roots. Two
-walks run at a time across bases, and a released snapshot's walk stops. A
-walk takes the sum of a file that has not changed since an earlier snapshot
-of the base, still the same entry with its change time before that
+walks run at a time across bases, and a released snapshot's walk stops. The
+walk streams the record to disk. Reopening a snapshot does not parse the
+record at startup; its first lookup builds a disposable, disk-backed index
+of line offsets. A walk takes the sum of a file that has not changed since
+an earlier snapshot of the base, still the same entry with its change time before that
 snapshot's fence, from that snapshot's record instead of reading it again.
 A file past the fence stays in the view while it is still that entry with
 those bytes, and each read sums it again through the open descriptor or

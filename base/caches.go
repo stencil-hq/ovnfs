@@ -310,6 +310,7 @@ func (c *Caches) finish() {
 // close waits for an active take before releasing the copied tree, if any.
 func (c *Caches) close() {
 	c.Wait()
+	c.heldFiles.close()
 	if c.files != nil {
 		c.files.close()
 	}
