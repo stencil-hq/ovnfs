@@ -87,7 +87,17 @@ func (f *sourceFile) Seek(off int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		off += f.off
 	case io.SeekEnd:
-		off += f.info.Size()
+		// Once on the captured content, its own length: the capture's stat
+		// data may describe other bytes (see Base.capturedSize).
+		size := f.info.Size()
+		if f.captured != nil {
+			end, err := f.captured.Seek(0, io.SeekEnd)
+			if err != nil {
+				return 0, err
+			}
+			size = end
+		}
+		off += size
 	default:
 		return 0, syscall.EINVAL
 	}

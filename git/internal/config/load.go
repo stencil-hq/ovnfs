@@ -9,21 +9,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/stencil-hq/ovnfs/internal/gitsys"
 )
 
 // maxIncludeDepth is how deep includes may nest before git assumes a cycle.
 const maxIncludeDepth = 10
-
-// systemConfig is the system-wide file. git's real location is
-// $(prefix)/etc/gitconfig for its install prefix (e.g. /opt/homebrew/etc on
-// Homebrew), which we cannot know; we use the conventional /etc/gitconfig,
-// and on Windows no system file unless GIT_CONFIG_SYSTEM names one.
-func systemConfig() string {
-	if runtime.GOOS == "windows" {
-		return ""
-	}
-	return "/etc/gitconfig"
-}
 
 // errRemoteURLInHasconfig is git's refusal to let files behind a
 // hasconfig:remote.*.url condition influence the condition itself.
@@ -131,9 +122,9 @@ func (l *loader) plan(repository bool) error {
 		noSystem = b
 	}
 	if !noSystem {
-		file := systemConfig()
-		if v, ok := l.env("GIT_CONFIG_SYSTEM"); ok {
-			file = v
+		file, ok := l.env("GIT_CONFIG_SYSTEM")
+		if !ok {
+			file = gitsys.ConfigFile(l.env)
 		}
 		if file != "" {
 			l.sources = append(l.sources, source{scope: ScopeSystem, file: file})
