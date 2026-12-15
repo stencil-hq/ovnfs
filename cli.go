@@ -58,6 +58,18 @@ func daemonAccessHint(args any, err error) error {
 	if !ok {
 		return err
 	}
+	path, ok := strings.CutPrefix(msg, "open ")
+	if rev, wrapped := strings.CutPrefix(msg, "revision "); wrapped {
+		quoted, parseErr := strconv.QuotedPrefix(rev)
+		if parseErr != nil {
+			return err
+		}
+		path, ok = strings.CutPrefix(rev[len(quoted):], ": open ")
+	}
+	// Rel cleans link/../file, which can refer to a different file on disk.
+	if !ok || filepath.Clean(path) != path {
+		return err
+	}
 	var dir string
 	switch a := args.(type) {
 	case api.NewArgs:
@@ -68,10 +80,6 @@ func daemonAccessHint(args any, err error) error {
 		dir = a.Dir
 	}
 	if dir == "" {
-		return err
-	}
-	_, path, ok := strings.Cut(": "+msg, ": open ")
-	if !ok {
 		return err
 	}
 	name, relErr := filepath.Rel(dir, path)
@@ -94,7 +102,7 @@ func daemonAccessHint(args any, err error) error {
 		return err
 	}
 	f.Close()
-	return fmt.Errorf("%w\nThe CLI can open this path but the daemon cannot. Check macOS Files & Folders access. When checkouts are idle, try `ovnfs restart` from this terminal.", err)
+	return fmt.Errorf("%w\nThe CLI can open this path but the daemon cannot. Check macOS Files & Folders access or try `ovnfs restart` when checkouts are idle.", err)
 }
 
 // close releases the daemon connection, if one was made.

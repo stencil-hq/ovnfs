@@ -30,6 +30,9 @@ func TestDaemonAccessHint(t *testing.T) {
 	if err := os.WriteFile(ref, []byte("ref"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(".", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
 	search := api.SearchArgs{Dir: dir}
 	newArgs := api.NewArgs{Dir: dir}
 	for _, tc := range []struct {
@@ -38,6 +41,8 @@ func TestDaemonAccessHint(t *testing.T) {
 		hint bool
 	}{
 		{newArgs, `revision "HEAD^{commit}": open ` + ref + ": operation not permitted", true},
+		{newArgs, `revision "HEAD^{/fix: open crash}": open ` + ref + ": operation not permitted", true},
+		{newArgs, "open " + dir + "/link/../main: operation not permitted", false},
 		{api.GlobArgs{SearchArgs: search}, "open " + dir + ": operation not permitted", true},
 		{api.GrepArgs{SearchArgs: search}, "open " + ref + ": operation not permitted", true},
 		{newArgs, "open " + dir + "/missing: operation not permitted", false},
