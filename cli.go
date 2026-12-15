@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alecthomas/kong"
@@ -38,7 +39,70 @@ func (c *cli) call(op string, args any) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return client.Call(c.ctx, op, args)
+	raw, err := client.Call(c.ctx, op, args)
+	if err != nil && runtime.GOOS == "darwin" && !c.json {
+		err = daemonAccessHint(args, err)
+	}
+	return raw, err
+}
+
+// daemonAccessHint checks for a macOS privacy mismatch without restarting a
+// daemon that may be serving live checkouts.
+func daemonAccessHint(args any, err error) error {
+	remote, ok := errors.AsType[*admin.RemoteError](err)
+	if !ok || remote.Code != "io" {
+		return err
+	}
+	// Older daemons send only the text of the (possibly wrapped) PathError.
+	msg, ok := strings.CutSuffix(remote.Message, ": operation not permitted")
+	if !ok {
+		return err
+	}
+	path, ok := strings.CutPrefix(msg, "open ")
+	if rev, wrapped := strings.CutPrefix(msg, "revision "); wrapped {
+		quoted, parseErr := strconv.QuotedPrefix(rev)
+		if parseErr != nil {
+			return err
+		}
+		path, ok = strings.CutPrefix(rev[len(quoted):], ": open ")
+	}
+	// Rel cleans link/../file, which can refer to a different file on disk.
+	if !ok || filepath.Clean(path) != path {
+		return err
+	}
+	var dir string
+	switch a := args.(type) {
+	case api.NewArgs:
+		dir = a.Dir
+	case api.GlobArgs:
+		dir = a.Dir
+	case api.GrepArgs:
+		dir = a.Dir
+	}
+	if dir == "" {
+		return err
+	}
+	name, relErr := filepath.Rel(dir, path)
+	if relErr != nil || !filepath.IsLocal(name) {
+		return err
+	}
+
+	// Never follow a path from the reply outside the requested directory.
+	root, openErr := os.OpenRoot(dir)
+	if openErr != nil {
+		return err
+	}
+	defer root.Close()
+	info, statErr := root.Stat(name)
+	if statErr != nil || !(info.IsDir() || info.Mode().IsRegular()) {
+		return err
+	}
+	f, openErr := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if openErr != nil {
+		return err
+	}
+	f.Close()
+	return fmt.Errorf("%w\nThe CLI can open this path but the daemon cannot. Check macOS Files & Folders access or try `ovnfs restart` when checkouts are idle.", err)
 }
 
 // close releases the daemon connection, if one was made.
