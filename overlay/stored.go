@@ -3,6 +3,7 @@ package overlay
 import (
 	"bytes"
 	"compress/flate"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -277,7 +279,7 @@ func (l *Layer) Store(ids map[string]string, tree string, blobs Blobs) error {
 	l.mu.Lock()
 	l.blobs, l.ids, l.tree, l.metadata = blobs, ids, tree, data
 	l.mu.Unlock()
-	l.prune()
+	_, l.pruned = l.prune()
 	collapse(l.dir)
 	return nil
 }
@@ -365,8 +367,14 @@ const collapsing = ".manifest"
 // steps persisted, so none needs a sync. It is best effort: a directory still
 // holding anything stays as it is.
 func collapse(dir string) {
-	items, err := os.ReadDir(dir)
-	if err != nil || len(items) != 1 || items[0].Name() != manifestName {
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	// A mixed layer can have thousands of raw files at its root.
+	names, err := f.Readdirnames(2)
+	f.Close()
+	if err != nil || len(names) != 1 || names[0] != manifestName {
 		return
 	}
 	staged := dir + collapsing
@@ -400,6 +408,23 @@ func recoverCollapse(dir string) error {
 	return durable.Dir(filepath.Dir(dir))
 }
 
+// Verification is a restart token for [OpenLayerCached]. Only a fully decoded
+// manifest whose redundant files were successfully pruned gets one.
+func (l *Layer) Verification() string { return l.verified }
+
+// Bind the exact bytes to the GC root, identity reservation and root attributes
+// observed by a full decode. A prefix read must agree even if fields follow the
+// entries or keys repeat. Bump the tag if validation or identity rules change.
+func (l *Layer) digest() string {
+	id, _ := ident.Of(l.rootInfo)
+	mt := l.rootInfo.ModTime()
+	h := sha256.New()
+	fmt.Fprintf(h, "ovnfs-layer-1:%s:%s:%d:%d:%d:%d:%d:%d:%s", runtime.GOOS, runtime.GOARCH,
+		manifestVersion, l.synthetic, id, mt.Unix(), mt.Nanosecond(), len(l.tree), l.tree)
+	h.Write(l.metadata)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
 // OpenLayer loads the frozen layer at dir: from its manifest once stored (the
 // manifest file itself, or one inside the directory of a layer that keeps raw
 // files), with blobs serving the stored content, else by indexing its raw
@@ -407,6 +432,13 @@ func recoverCollapse(dir string) error {
 // or an open file between writing the manifest and removing raw files). It
 // fails on an unreadable, malformed or unknown-version manifest.
 func OpenLayer(dir string, blobs Blobs) (*Layer, error) {
+	return OpenLayerCached(dir, blobs, "")
+}
+
+// OpenLayerCached is like [OpenLayer], but a matching [Layer.Verification]
+// defers indexing until the first lookup. A missing or stale token requires
+// full validation and recovery before returning.
+func OpenLayerCached(dir string, blobs Blobs, verified string) (*Layer, error) {
 	root, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -422,8 +454,8 @@ func OpenLayer(dir string, blobs Blobs) (*Layer, error) {
 	if info.IsDir() {
 		at = filepath.Join(root, manifestName)
 	}
-	f, err := os.Open(at)
-	if errors.Is(err, fs.ErrNotExist) && info.IsDir() {
+	data, err := os.ReadFile(at)
+	if errors.Is(err, fs.ErrNotExist) && info.IsDir() && verified == "" {
 		// A manifest never published leaves at most its staging file.
 		if err := os.Remove(at + ".tmp"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
@@ -431,24 +463,46 @@ func OpenLayer(dir string, blobs Blobs) (*Layer, error) {
 		return indexLayer(root, false)
 	}
 	if err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(f)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
 		return nil, fmt.Errorf("overlay: layer manifest %s: %w", at, err)
 	}
-	l, err := RestoreLayer(root, data, blobs)
-	if err != nil {
+	l := &Layer{dir: root, blobs: blobs, metadata: data}
+	if verified != "" && l.restore(true) == nil && l.digest() == verified {
+		if info.IsDir() {
+			collapse(root) // retry a failed rename even after successful pruning
+		}
+		l.verified = verified
+		return l, nil
+	}
+	if err := l.restore(false); err != nil {
 		return nil, err
 	}
+	clean := true
 	if info.IsDir() {
-		l.prune()
+		_, clean = l.prune()
 		collapse(root)
 	}
+	if clean {
+		l.verified = l.digest()
+		// An upgrade may validate many large layers in a row. Don't retain
+		// every index until the first idle sweep.
+		l.resident.Store(nil)
+	}
 	return l, nil
+}
+
+// RestoreStored returns a coolable copy after [Layer.Store], without rereading
+// the manifest or repeating the cleanup it just attempted.
+func (l *Layer) RestoreStored() (*Layer, error) {
+	l.storing.Lock()
+	defer l.storing.Unlock()
+	if l.metadata == nil {
+		return nil, fs.ErrInvalid
+	}
+	fresh, err := RestoreLayer(l.dir, l.metadata, l.blobs)
+	if err == nil && l.pruned {
+		fresh.verified = fresh.digest()
+	}
+	return fresh, err
 }
 
 // RestoreLayer loads compressed metadata persisted by the caller; raw entries
@@ -460,34 +514,48 @@ func RestoreLayer(dir string, data []byte, blobs Blobs) (*Layer, error) {
 		return nil, err
 	}
 	l := &Layer{dir: root, blobs: blobs, metadata: data}
-	v, err := l.decode()
-	if err != nil {
+	if err := l.restore(false); err != nil {
 		return nil, err
 	}
-	l.tree, l.synthetic = v.tree, v.synthetic
-	l.resident.Store(v)
 	return l, nil
+}
+
+// restore reads the fields needed to open checkouts before publishing l.
+// Only the verified restart path may use the prefix ending at the root.
+func (l *Layer) restore(rootOnly bool) error {
+	v, err := l.decode(rootOnly)
+	if err != nil {
+		return err
+	}
+	l.tree, l.synthetic, l.rootInfo = v.tree, v.synthetic, v.entries[""].Info
+	if !rootOnly {
+		l.resident.Store(v)
+	}
+	return nil
 }
 
 // decode builds the index l's metadata describes, one manifest entry at a time:
 // buffering the whole document and its entry slice cost several times the
 // index itself. Every decode restores the same identities.
-func (l *Layer) decode() (*Layer, error) {
+func (l *Layer) decode(rootOnly bool) (*Layer, error) {
 	reader := flate.NewReader(bytes.NewReader(l.metadata))
 	defer reader.Close()
-	if l.legacy == 0 {
-		h := fnv.New64a()
-		h.Write(l.metadata)
-		l.legacy = h.Sum64()
-	}
-	v := &Layer{dir: l.dir, legacy: l.legacy}
+	v := &Layer{dir: l.dir}
 	var m manifest
-	loadErr, err := v.decodeManifest(reader, &m)
+	loadErr, err := v.decodeManifest(reader, &m, rootOnly)
 	if err != nil {
 		return nil, fmt.Errorf("overlay: layer manifest %s: %w", l.dir, err)
 	}
 	if m.Version != manifestVersion && m.Version != 1 {
 		return nil, fmt.Errorf("overlay: layer manifest in %s has version %d, want 1 or %d", l.dir, m.Version, manifestVersion)
+	}
+	if m.Version == 1 {
+		if l.legacy == 0 {
+			h := fnv.New64a()
+			h.Write(l.metadata)
+			l.legacy = h.Sum64()
+		}
+		v.legacy = l.legacy
 	}
 	if loadErr == nil {
 		loadErr = v.identify(m.Version)
@@ -556,8 +624,9 @@ func (v *Layer) legacyIdentity(p string, info storedInfo) ident.ID {
 // encoding/json does, and indexes each entry into v instead of keeping them.
 // The containers must close; a repeated entries key replaces the earlier
 // array. The caller checks the final version before loadErr, the first load
-// failure of the last array.
-func (v *Layer) decodeManifest(r io.Reader, m *manifest) (loadErr, err error) {
+// failure of the last array. A root-only probe stops at the first entry;
+// its result is provisional until the verification token matches.
+func (v *Layer) decodeManifest(r io.Reader, m *manifest, rootOnly bool) (loadErr, err error) {
 	dec := json.NewDecoder(r)
 	if err := delim(dec, '{'); err != nil {
 		return nil, err
@@ -589,6 +658,9 @@ func (v *Layer) decodeManifest(r io.Reader, m *manifest) (loadErr, err error) {
 				var me manifestEntry
 				if err = dec.Decode(&me); err == nil && loadErr == nil {
 					loadErr = v.load(i, me)
+					if rootOnly {
+						return loadErr, nil
+					}
 				}
 			}
 			if err == nil {
@@ -638,7 +710,7 @@ func (l *Layer) RemoveMetadata() error {
 	}
 	at, raw := l.dir, false
 	if info.IsDir() {
-		raw = l.prune()
+		raw, _ = l.prune()
 		at = filepath.Join(l.dir, manifestName)
 	}
 	if err := os.Remove(at); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -719,15 +791,21 @@ func (l *Layer) load(i int, me manifestEntry) error {
 // redundant (stored content, whiteout and opaque markers) and the directories
 // left empty, keeping raw entries. It is best effort: what cannot be removed now
 // (a file open on Windows) is retried when the layer is next opened. It reports
-// whether the layer still holds raw entries.
-func (l *Layer) prune() bool {
+// whether the layer still holds raw entries and whether cleanup completed.
+func (l *Layer) prune() (raw, clean bool) {
 	l.mu.RLock()
 	ids := l.view().ids
 	l.mu.RUnlock()
-	_ = os.Remove(filepath.Join(l.dir, originsName))
-	_ = os.Remove(filepath.Join(l.dir, tableName))
-	_ = os.Remove(filepath.Join(l.dir, tableName+".tmp"))
-	_ = os.Remove(filepath.Join(l.dir, originsName+".tmp"))
+	clean = true
+	remove := func(name string) {
+		if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			clean = false
+		}
+	}
+	remove(filepath.Join(l.dir, originsName))
+	remove(filepath.Join(l.dir, tableName))
+	remove(filepath.Join(l.dir, tableName+".tmp"))
+	remove(filepath.Join(l.dir, originsName+".tmp"))
 	var dirs []string
 	held := make(map[string]bool) // directories holding a raw entry, the root included
 	_ = l.Walk(func(p string, e Entry) error {
@@ -739,19 +817,19 @@ func (l *Layer) prune() bool {
 				_ = os.Chmod(host, perm|0o700)
 			}
 			if e.Opaque {
-				_ = os.Remove(filepath.Join(host, opaqueName))
+				remove(filepath.Join(host, opaqueName))
 			}
 			if e.Redirect != "" {
-				_ = os.Remove(filepath.Join(host, redirectName))
+				remove(filepath.Join(host, redirectName))
 			}
 			if p != "" {
 				dirs = append(dirs, p)
 			}
 		case KindWhiteout:
-			_ = os.Remove(filepath.Join(l.dir, filepath.FromSlash(parent(p)), whPrefix+path.Base(p)))
+			remove(filepath.Join(l.dir, filepath.FromSlash(parent(p)), whPrefix+path.Base(p)))
 		default:
 			if _, ok := ids[p]; ok {
-				_ = os.Remove(host)
+				remove(host)
 				return nil
 			}
 			for d := parent(p); !held[d]; d = parent(d) {
@@ -768,8 +846,8 @@ func (l *Layer) prune() bool {
 	// holds only AppleDouble "._" files, deleting them with it.
 	for _, dir := range slices.Backward(dirs) {
 		if !held[dir] {
-			_ = os.Remove(filepath.Join(l.dir, filepath.FromSlash(dir)))
+			remove(filepath.Join(l.dir, filepath.FromSlash(dir)))
 		}
 	}
-	return held[""]
+	return held[""], clean
 }

@@ -227,6 +227,87 @@ func TestStoredLayerServesTheSameView(t *testing.T) {
 	}
 }
 
+// TestCachedLayerStartup keeps a checkout over a mixed layer cold, including
+// when the empty upper inherits its root and reserves new synthetic identities.
+func TestCachedLayerStartup(t *testing.T) {
+	sf := newStoredFixture(t)
+	sf.layer.synthetic = 2 * syntheticBlock
+	raw := sf.readOnlyView(t, sf.layer)
+	want := viewOf(t, raw)
+	wantRoot := idOf(t, raw, "")
+	must(t, sf.layer.Store(sf.ids, "tree", sf.blobs))
+	stored, err := sf.layer.RestoreStored()
+	must(t, err)
+	if stored.Verification() == "" {
+		t.Fatal("no restart token after storing a mixed layer")
+	}
+	l, err := OpenLayerCached(sf.dir, sf.blobs, stored.Verification())
+	must(t, err)
+	f, err := New(t.TempDir(), []*Layer{l}, sf.bottom, nil)
+	must(t, err)
+	info, err := f.Lstat("")
+	must(t, err)
+	if idOf(t, f, "") != wantRoot || info.ModTime().UnixNano() != want[""].MTime {
+		t.Fatalf("upper did not inherit the frozen root: %v", info)
+	}
+	if l.Tree() != "tree" || f.ids.syn.mark() < sf.layer.synthetic {
+		t.Fatalf("lost GC root or identity reservation: %q, %d", l.Tree(), f.ids.syn.mark())
+	}
+	if l.resident.Load() != nil {
+		t.Fatal("opening an empty upper loaded the frozen index")
+	}
+	if got := read(t, f, "src/hard"); got != "alpha" {
+		t.Fatalf("first read through hard link = %q", got)
+	}
+	assertSameView(t, viewOf(t, sf.readOnlyView(t, l)), want)
+}
+
+// TestChangedLayerManifest checks that a stored layer cannot silently fall back
+// to just its remaining raw files if its manifest changes or disappears.
+func TestChangedLayerManifest(t *testing.T) {
+	sf := newStoredFixture(t)
+	must(t, sf.layer.Store(sf.ids, "tree", sf.blobs))
+	l, err := OpenLayer(sf.dir, sf.blobs)
+	must(t, err)
+	if l.Verification() == "" {
+		t.Fatal("a validated legacy state did not get a restart token")
+	}
+	at := filepath.Join(sf.dir, manifestName)
+	// Keep the entire prefix readable; only the full decode or a checksum
+	// over every compressed byte can distinguish this truncated manifest.
+	data := l.Metadata()
+	must(t, os.WriteFile(at, data[:len(data)*3/4], 0o600))
+	if _, err := OpenLayerCached(sf.dir, sf.blobs, l.Verification()); err == nil {
+		t.Fatal("accepted a damaged manifest")
+	}
+	must(t, os.Remove(at))
+	if _, err := OpenLayerCached(sf.dir, sf.blobs, l.Verification()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing manifest silently lost stored entries: %v", err)
+	}
+}
+
+// TestVerificationWaitsForCleanup leaves a nonempty directory in the way of
+// pruning a stored file. A later open must retry instead of skipping cleanup.
+func TestVerificationWaitsForCleanup(t *testing.T) {
+	sf := newStoredFixture(t)
+	must(t, sf.layer.Store(sf.ids, "tree", sf.blobs))
+	blocked := filepath.Join(sf.dir, "src", "a.txt")
+	must(t, os.MkdirAll(blocked, 0o755))
+	child := filepath.Join(blocked, "child")
+	must(t, os.WriteFile(child, nil, 0o600))
+	l, err := OpenLayer(sf.dir, sf.blobs)
+	must(t, err)
+	if l.Verification() != "" {
+		t.Fatal("saved a restart token despite incomplete cleanup")
+	}
+	must(t, os.Remove(child))
+	recovered, err := OpenLayerCached(sf.dir, sf.blobs, l.Verification())
+	must(t, err)
+	if _, err := os.Stat(blocked); !errors.Is(err, fs.ErrNotExist) || recovered.Verification() == "" {
+		t.Fatalf("cleanup did not finish on retry: %v", err)
+	}
+}
+
 // TestOpenLayerFinishesInterruptedStore checks recovery from a crash after the
 // manifest was written but before raw files were removed, and that a layer
 // whose manifest was never published is indexed raw.
@@ -265,6 +346,40 @@ func TestOpenLayerFinishesInterruptedStore(t *testing.T) {
 	}
 }
 
+// TestVerifiedLayerLateFields exercises manifests whose prefix alone would
+// lose a GC root or allow an upper to reuse a frozen synthetic identity.
+func TestVerifiedLayerLateFields(t *testing.T) {
+	const entries = `"e":[{"p":"","k":2,"m":2147484141}]`
+	for name, body := range map[string]string{
+		"late":     `{"v":1,` + entries + `,"r":"tree","n":123}`,
+		"repeated": `{"v":1,"r":"old","n":1,` + entries + `,"R":"tree","N":123}`,
+		"version":  `{` + entries + `,"r":"tree","n":123,"v":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "layer")
+			must(t, os.WriteFile(file, compressedJSON(t, body), 0o600))
+			l, err := OpenLayer(file, memBlobs{})
+			must(t, err)
+			reopened, err := OpenLayerCached(file, memBlobs{}, l.Verification())
+			must(t, err)
+			if reopened.Tree() != "tree" || reopened.synthetic != 123 {
+				t.Fatalf("reopened with tree %q and mark %d", reopened.Tree(), reopened.synthetic)
+			}
+		})
+	}
+}
+
+func compressedJSON(t *testing.T, body string) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	w, err := flate.NewWriter(&data, flate.DefaultCompression)
+	must(t, err)
+	_, err = w.Write([]byte(body))
+	must(t, err)
+	must(t, w.Close())
+	return data.Bytes()
+}
+
 // TestOpenLayerRejectsBadManifests checks malformed and unknown manifests fail.
 func TestOpenLayerRejectsBadManifests(t *testing.T) {
 	for name, body := range map[string]string{
@@ -277,13 +392,7 @@ func TestOpenLayerRejectsBadManifests(t *testing.T) {
 		"reserved":       `{"v":1,"e":[{"p":"","k":2,"m":2147484141},{"p":".wh.a","k":1,"m":420}]}`,
 	} {
 		dir := t.TempDir()
-		var data bytes.Buffer
-		w, err := flate.NewWriter(&data, flate.DefaultCompression)
-		must(t, err)
-		_, err = w.Write([]byte(body))
-		must(t, err)
-		must(t, w.Close())
-		must(t, os.WriteFile(filepath.Join(dir, manifestName), data.Bytes(), 0o600))
+		must(t, os.WriteFile(filepath.Join(dir, manifestName), compressedJSON(t, body), 0o600))
 		if _, err := OpenLayer(dir, memBlobs{}); err == nil {
 			t.Fatalf("%s: loaded %s", name, body)
 		}

@@ -154,7 +154,7 @@ func Open(c Config) (*Registry, error) {
 		if len(disk.Metadata) != 0 {
 			layer, openErr = overlay.RestoreLayer(dir, disk.Metadata, blobFiles{st})
 		} else {
-			layer, openErr = overlay.OpenLayer(dir, blobFiles{st})
+			layer, openErr = overlay.OpenLayerCached(dir, blobFiles{st}, disk.Verified)
 		}
 		if openErr != nil {
 			cleanup()
@@ -1161,7 +1161,7 @@ func (r *Registry) storeLayers(kept layerBlobs) {
 // whose index is dropped while unused (see overlay.Layer.Cool). On failure the
 // resident layer keeps serving.
 func (r *Registry) restoreStored(rec *layerRecord, old *overlay.Layer) {
-	fresh, err := overlay.RestoreLayer(old.Dir(), old.Metadata(), blobFiles{r.store})
+	fresh, err := old.RestoreStored()
 	if err != nil {
 		return
 	}

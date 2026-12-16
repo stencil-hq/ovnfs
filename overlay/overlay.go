@@ -154,11 +154,7 @@ func New(upper string, layers []*Layer, bottom Bottom, mem *Memory) (*FS, error)
 	}
 	// A fresh upper must not change the visible root's timestamp.
 	if len(f.index.entries) == 1 {
-		idx := f.index
-		f.index = nil
-		_, info, e := f.lookup("")
-		f.index = idx
-		if e == nil {
+		if info, err := f.lowerRoot(); err == nil {
 			if err := os.Chtimes(f.upper, info.ModTime(), info.ModTime()); err != nil {
 				return nil, err
 			}
@@ -179,15 +175,9 @@ func (f *FS) inheritRoot() error {
 	if id, err := f.ids.stored(f.upper); err != nil || id != 0 {
 		return err
 	}
-	var lower os.FileInfo
-	if len(f.layers) != 0 {
-		lower = f.layers[0].view().entries[""].Info
-	} else if f.bottom != nil {
-		info, err := f.bottom.Lstat("")
-		if err != nil && !missing(err) {
-			return err
-		}
-		lower = info
+	lower, err := f.lowerRoot()
+	if err != nil && !missing(err) {
+		return err
 	}
 	if lower == nil {
 		return nil
@@ -196,6 +186,16 @@ func (f *FS) inheritRoot() error {
 		return f.ids.persist(f.upper, id)
 	}
 	return nil
+}
+
+// lowerRoot inherits the identity and mtime of a stored root without
+// materializing the rest of the top layer just to open an empty upper.
+func (f *FS) lowerRoot() (os.FileInfo, error) {
+	if len(f.layers) != 0 && f.layers[0].rootInfo != nil {
+		return f.layers[0].rootInfo, nil
+	}
+	_, info, err := f.lookupBelow("", "")
+	return info, err
 }
 
 // Rebase changes the immutable bottom without disturbing open files or inode identities.
