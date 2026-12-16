@@ -201,6 +201,47 @@ func TestRootListsCheckoutsReadOnly(t *testing.T) {
 	}
 }
 
+// TestColdUpperOpen reads a single upper file after the index has cooled.
+// Resolving the kernel's OPEN by walking the upper would visit unrelated
+// trees (e.g. all of node_modules for a read of .git).
+func TestColdUpperOpen(t *testing.T) {
+	f := newFixture(t, nil)
+	var s checkout.Session
+	if err := f.reg.Enter("alpha", &s); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Done()
+	if err := s.FS.MkdirAll("unrelated", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file, err := s.FS.Create("probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.Write([]byte("upper"))
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FS.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	s.FS.Cool(time.Now().Add(time.Second))
+
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if _, err := unix.InotifyAddWatch(fd, filepath.Join(s.FS.Upper(), "unrelated"), unix.IN_OPEN); err != nil {
+		t.Fatal(err)
+	}
+	f.read(t, "alpha/probe", "upper")
+	var buf [unix.SizeofInotifyEvent + unix.NAME_MAX + 1]byte
+	if n, err := unix.Read(fd, buf[:]); err != unix.EAGAIN {
+		t.Fatalf("opening probe visited unrelated directory: inotify read %d, %v", n, err)
+	}
+}
+
 // TestCheckoutReadWrite exercises the file and directory operations inside one checkout.
 func TestCheckoutReadWrite(t *testing.T) {
 	f := newFixture(t, map[string]string{"file": "lower", "dir/full": "x"})
