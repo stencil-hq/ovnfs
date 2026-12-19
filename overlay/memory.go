@@ -24,6 +24,9 @@ import (
 // files still count against the budget.
 const fileOverhead = 256
 
+// initialCapacity is the usual first allocation for a memory file.
+const initialCapacity = 4096
+
 // smallFileMax is the data capacity a file may claim by evicting peers;
 // larger allocations use spare budget only. A cargo build's median rlib was
 // about 130 KB, and spilling at 64 KiB slowed a cold scripts/buildbench replay
@@ -74,6 +77,7 @@ type Memory struct {
 	mu      sync.Mutex
 	queues  map[*FS]error // overlays whose queue of host changes is parked, see [FS.applier]
 	used    int64
+	spare   []byte    // one initial buffer, only while the budget has room
 	lru     list.List // *memFile, most recently used first
 	parked  list.List // *memFile whose spill failed, oldest first
 	lastErr error     // the latest spill failure of a parked file
@@ -223,11 +227,22 @@ func (mem *Memory) touch(m *memFile) {
 	mem.mu.Unlock()
 }
 
-// uncharge returns n of m's bytes after its data shrank.
-func (mem *Memory) uncharge(m *memFile, n int64) {
+// dropData sets aside at most one initial buffer across all overlays, so a
+// burst of files cannot grow the reserve. The caller holds mem.mu.
+func (mem *Memory) dropData(m *memFile) {
+	if cap(m.data) == initialCapacity && mem.fileMax >= initialCapacity {
+		mem.spare = m.data[:0]
+	}
+	m.data = nil
+}
+
+// empty returns the data charge of a file truncated to zero.
+func (mem *Memory) empty(m *memFile) {
 	mem.mu.Lock()
+	n := int64(cap(m.data))
 	mem.used -= n
 	m.charged -= n
+	mem.dropData(m)
 	mem.mu.Unlock()
 }
 
@@ -247,6 +262,9 @@ func (mem *Memory) release(m *memFile) {
 	}
 	mem.used -= m.charged
 	m.charged = 0
+	if len(m.handles) == 0 {
+		mem.dropData(m)
+	}
 	mem.mu.Unlock()
 }
 
@@ -418,7 +436,8 @@ func (i memInfo) Sys() any { return memStat(i) }
 func (i memInfo) Identity() ident.ID { return i.id }
 
 // admit charges n more bytes to m, linking it into the budget's LRU, after
-// spilling least recently used files while the budget is exhausted. It reports
+// spilling least recently used files while the budget is exhausted. On first
+// growth it may supply an empty buffer of the requested capacity. It reports
 // false when a large file would evict peers, nothing more can spill, or any
 // file is parked (so no new data joins memory that may not reach the disk).
 // The caller holds f.mu and falls back to disk on refusal.
@@ -437,6 +456,12 @@ func (f *FS) admit(m *memFile, n int64) bool {
 				m.elem = mem.lru.PushFront(m)
 			} else {
 				mem.lru.MoveToFront(m.elem)
+				if n == initialCapacity && cap(m.data) == 0 && mem.spare != nil {
+					m.data, mem.spare = mem.spare, nil
+				}
+			}
+			if mem.limit-mem.used < initialCapacity {
+				mem.spare = nil
 			}
 			m.touched = time.Now()
 			if mem.idle > 0 && !mem.writing {
@@ -538,8 +563,9 @@ func readBounded(r io.Reader, size, limit int64) ([]byte, error) {
 }
 
 // grow makes room for size bytes of m's data, spilling m instead when it would
-// outgrow the per-file limit or the budget. It reports whether m is still in
-// memory. Unlinked files cannot spill and grow unbudgeted.
+// outgrow the per-file limit or the budget. A fresh buffer is already zeroed
+// through size. It reports whether m is still in memory. Unlinked files
+// cannot spill and grow unbudgeted.
 func (f *FS) grow(m *memFile, size int64) (bool, error) {
 	c := int64(cap(m.data))
 	// A copied-up slice may have spare capacity beyond the per-file limit.
@@ -549,14 +575,17 @@ func (f *FS) grow(m *memFile, size int64) (bool, error) {
 	if size <= c {
 		return true, nil
 	}
-	next := max(size, 2*c, 4096)
+	next := max(size, 2*c, initialCapacity)
 	if m.path != "" {
 		next = min(next, f.mem.fileMax)
 		if !f.admit(m, next-c) {
 			return false, f.spill(m)
 		}
+		if int64(cap(m.data)) == next {
+			return true, nil
+		}
 	}
-	data := make([]byte, len(m.data), next)
+	data := make([]byte, size, next)
 	copy(data, m.data)
 	m.data = data
 	return true, nil
@@ -570,8 +599,7 @@ func (f *FS) truncateMem(m *memFile, size int64) (bool, error) {
 		return false, err
 	}
 	if size == 0 && m.path != "" {
-		f.mem.uncharge(m, int64(cap(m.data)))
-		m.data = nil
+		f.mem.empty(m)
 	} else {
 		m.resize(size)
 	}
@@ -665,7 +693,6 @@ func (f *FS) writeBack(m *memFile) {
 func (f *FS) installedAs(m *memFile, info os.FileInfo) {
 	p := m.path
 	others := f.retire(m)
-	m.data = nil
 	f.cacheInfo(p, info)
 	f.unsettled[parent(p)] = struct{}{}
 	f.linkInstalled(p, others)
@@ -1164,8 +1191,11 @@ func (h *memHandle) write(p []byte, off int64, seq bool) (int, error) {
 		}
 		return n, err
 	}
-	if end > int64(len(m.data)) {
-		m.resize(end)
+	if old := int64(len(m.data)); end > old {
+		m.data = m.data[:end]
+		if off > old {
+			clear(m.data[old:off])
+		}
 	}
 	copy(m.data[off:], p)
 	now := time.Now()

@@ -194,6 +194,90 @@ func TestMemoryEvictsAcrossOverlays(t *testing.T) {
 	}
 }
 
+func TestMemoryBufferIsolation(t *testing.T) {
+	const page = 4096
+	mem := NewMemory(2*(fileOverhead+page), page, 0)
+	a, err := New(t.TempDir(), nil, nil, mem)
+	must(t, err)
+	b, err := New(t.TempDir(), nil, nil, mem)
+	must(t, err)
+	data := strings.Repeat("x", page)
+	write(t, a, "old", data, os.O_CREATE|os.O_WRONLY)
+	must(t, a.Remove("old"))
+
+	h, err := b.OpenFile("b", os.O_CREATE|os.O_RDWR, 0o644)
+	must(t, err)
+	defer h.Close()
+	_, err = h.(io.WriterAt).WriteAt([]byte("y"), page-1)
+	must(t, err)
+	if got := read(t, b, "b"); got != strings.Repeat("\x00", page-1)+"y" {
+		t.Fatal("sparse write exposed another overlay's contents")
+	}
+	must(t, h.Truncate(0))
+	must(t, h.Truncate(page))
+	if got := read(t, b, "b"); got != strings.Repeat("\x00", page) {
+		t.Fatal("truncate exposed discarded contents")
+	}
+	must(t, b.Remove("b"))
+	write(t, a, "new", data, os.O_CREATE|os.O_WRONLY)
+	var old [page]byte
+	_, err = h.ReadAt(old[:], 0)
+	must(t, err)
+	if old != [page]byte{} {
+		t.Fatal("new file overwrote the unlinked handle")
+	}
+	if used, _ := mem.Usage(); used != fileOverhead+page {
+		t.Fatalf("one remaining file charged %d bytes", used)
+	}
+}
+
+func TestMemorySparseRegrowth(t *testing.T) {
+	const limit = 8 << 10
+	mem := NewMemory(2*limit, limit, 0)
+	f, err := New(t.TempDir(), nil, nil, mem)
+	must(t, err)
+	h, err := f.OpenFile("a", os.O_CREATE|os.O_RDWR, 0o644)
+	must(t, err)
+	defer h.Close()
+	w := h.(io.WriterAt)
+	_, err = h.Write(bytes.Repeat([]byte("x"), 256))
+	must(t, err)
+	must(t, h.Truncate(1))
+	_, err = w.WriteAt([]byte("y"), 128)
+	must(t, err)
+	must(t, h.Truncate(256))
+	_, err = w.WriteAt([]byte("z"), limit-1)
+	must(t, err)
+	want := make([]byte, limit)
+	want[0], want[128], want[limit-1] = 'x', 'y', 'z'
+	if got := read(t, f, "a"); got != string(want) {
+		t.Fatal("regrowing a truncated file exposed old contents or lost a write")
+	}
+	if used, _ := mem.Usage(); used != fileOverhead+limit {
+		t.Fatalf("resident file at its limit charged %d bytes", used)
+	}
+
+	// After unlink, the handle can still grow past the limit without
+	// charging its replacement or exposing the old contents.
+	must(t, f.Remove("a"))
+	write(t, f, "a", "new", os.O_CREATE|os.O_WRONLY)
+	before, _ := mem.Usage()
+	must(t, h.Truncate(1))
+	_, err = w.WriteAt([]byte("!"), limit)
+	must(t, err)
+	clear(want[1:])
+	want = append(want, '!')
+	got := make([]byte, len(want))
+	_, err = h.ReadAt(got, 0)
+	must(t, err)
+	if !bytes.Equal(got, want) || read(t, f, "a") != "new" {
+		t.Fatal("regrowing the old handle changed the wrong contents")
+	}
+	if after, _ := mem.Usage(); after != before {
+		t.Fatalf("unlinked handle changed the budget from %d to %d", before, after)
+	}
+}
+
 // TestMemoryFileLimit checks the last resident byte and the first spilled
 // byte, even when the copied-up file's backing slice has capacity for both.
 func TestMemoryFileLimit(t *testing.T) {
@@ -287,6 +371,96 @@ func TestSmallAdmissionSkipsLargeVictims(t *testing.T) {
 	for _, name := range []string{"a", "b"} {
 		if _, err := os.Stat(large.up(name)); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("create spilled large victim %q: stat = %v", name, err)
+		}
+	}
+}
+
+// BenchmarkMemoryGrow writes a fresh memory file in one or more chunks,
+// returning its buffer to the budget between iterations.
+func BenchmarkMemoryGrow(b *testing.B) {
+	for _, tc := range []struct {
+		name         string
+		chunk, count int
+	}{
+		{"tiny", 128, 1},
+		{"small", 1024, 1},
+		{"page", 4096, 1},
+		{"appends", 128, 32},
+		{"pages", 4096, 16},
+		{"large", 128 << 10, 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			f, err := New(b.TempDir(), nil, nil, NewMemory(1<<20, 256<<10, 0))
+			if err != nil {
+				b.Fatal(err)
+			}
+			h, err := f.Create("working")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer h.Close()
+			w := h.(io.WriterAt)
+			buf := bytes.Repeat([]byte("x"), tc.chunk)
+			b.SetBytes(int64(tc.chunk * tc.count))
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := range tc.count {
+					if _, err := w.WriteAt(buf, int64(i*tc.chunk)); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := h.Truncate(0); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkMemoryGrowBurst has multiple files live before any buffer can
+// be reused, unlike repeatedly replacing one file.
+func BenchmarkMemoryGrowBurst(b *testing.B) {
+	f, err := New(b.TempDir(), nil, nil, NewMemory(1<<20, 256<<10, 0))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var files [32]billy.File
+	for i := range files {
+		files[i], err = f.Create(fmt.Sprint(i))
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer files[i].Close()
+	}
+	var buf [128]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, h := range files {
+			if _, err := h.(io.WriterAt).WriteAt(buf[:], 0); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for _, h := range files {
+			if err := h.Truncate(0); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
+func BenchmarkMemoryTemporaryFile(b *testing.B) {
+	f, err := New(b.TempDir(), nil, nil, NewMemory(1<<20, 256<<10, 0))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var buf [128]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := writeFile(f, "tmp", buf[:], os.O_CREATE|os.O_WRONLY); err != nil {
+			b.Fatal(err)
+		}
+		if err := f.Remove("tmp"); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
