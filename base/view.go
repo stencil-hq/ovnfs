@@ -127,18 +127,63 @@ func (v bottom) Vanished(id ident.ID, ok func(string) bool) (string, os.FileInfo
 	})
 }
 
+// directory resolves a listing's path without following a final symlink.
+func (v bottom) directory(p string) (entry, error) {
+	e, err := v.resolve(p)
+	if err == nil && !e.info.IsDir() {
+		err = &fs.PathError{Op: "readdir", Path: p, Err: syscall.ENOTDIR}
+	}
+	return e, err
+}
+
+// HasChild checks the names visible through the overlay without registering
+// any of the directory's children as handed to a client (overlay.ChildFinder).
+func (v bottom) HasChild(p string, visible func(string) bool) (bool, error) {
+	p = overlay.Clean(p)
+	e, err := v.directory(p)
+	if err != nil {
+		return false, err
+	}
+	if e.snapshot {
+		<-v.c.done
+		return dirHasChild(v.c.path(p), visible, nil)
+	}
+	if e.fenced || e.live {
+		return v.folderHasChild(p, e, visible)
+	}
+	// Source entries survive even when the folder loses them. Only roots
+	// need checking against the snapshot, as in ReadDir.
+	x := v.b.index
+	for i, end := x.children(e.n); i < end; i++ {
+		child := x.nameOf(i)
+		if !visible(child) {
+			continue
+		}
+		if p != "" {
+			child = p + "/" + child
+		}
+		if x.kind(i) != kindNone {
+			if child != ".git" && !source.IsJJPath(child) {
+				return true, nil
+			}
+			continue
+		}
+		if _, err := v.below(child, child, i, x.class(i), probeRoot); err == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ReadDir lists a directory: captured source names with the roots the cache
 // snapshot shows, a snapshot directory, or a folder directory below a cache
 // root.
 func (v bottom) ReadDir(p string) ([]os.FileInfo, error) {
 	b := v.b
 	p = overlay.Clean(p)
-	e, err := v.resolve(p)
+	e, err := v.directory(p)
 	if err != nil {
 		return nil, err
-	}
-	if !e.info.IsDir() {
-		return nil, &fs.PathError{Op: "readdir", Path: p, Err: syscall.ENOTDIR}
 	}
 	if e.snapshot {
 		return v.c.list(p)
@@ -163,7 +208,7 @@ func (v bottom) ReadDir(p string) ([]os.FileInfo, error) {
 			child = p + "/" + child
 		}
 		if x.kind(n) == kindNone {
-			if root, err := v.below(child, child, n, x.class(n), true); err == nil {
+			if root, err := v.below(child, child, n, x.class(n), listRoot); err == nil {
 				out = append(out, root.info)
 			}
 			continue
@@ -389,20 +434,30 @@ func (v bottom) resolve(p string) (entry, error) {
 		}
 		return entry{host: host, info: info, n: n}, nil
 	}
-	return v.below(p, root, n, class, false)
+	return v.below(p, root, n, class, lookupEntry)
 }
+
+// A parent listing only needs the snapshot's roots ready; an emptiness
+// probe also leaves a copied file root's identity unregistered.
+type rootAccess uint8
+
+const (
+	lookupEntry rootAccess = iota
+	listRoot
+	probeRoot
+)
 
 // below finds what serves p, at or below the root of class whose index node
 // is n: the cache snapshot's copy of a local root, the folder's entry its
 // fence shows of a cache root. A view without a snapshot, and a root of
 // another class, has nothing there.
-func (v bottom) below(p, root string, n uint32, class rules.Class, listing bool) (entry, error) {
+func (v bottom) below(p, root string, n uint32, class rules.Class, access rootAccess) (entry, error) {
 	switch {
 	case v.c == nil:
 	case class == rules.Local && !v.c.copiesLocal(root):
 		return v.live(p, root, n)
 	case class == rules.Local:
-		info, err := v.c.lstat(p, root, n, listing)
+		info, err := v.c.lstat(p, root, n, access)
 		return entry{info: info, snapshot: true}, err
 	case class == rules.Cache:
 		return v.fenced(p, root, n)

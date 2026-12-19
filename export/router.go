@@ -224,6 +224,17 @@ func (r *Router) ReadDir(name string) ([]os.FileInfo, error) {
 	return s.FS.ReadDir(p)
 }
 
+// hasVisibleChild probes the directory of a failed remove or rename.
+func (r *Router) hasVisibleChild(name string) (bool, error) {
+	co, p := splitRouterPath(name)
+	var s checkout.Session
+	if err := r.enter(co, "readdir", name, &s); err != nil {
+		return false, err
+	}
+	defer s.Done()
+	return s.FS.HasChild(p, func(child string) bool { return !overlay.AppleDouble(child) })
+}
+
 // TempFile creates a temporary file in an existing checkout directory.
 func (r *Router) TempFile(dir, prefix string) (billy.File, error) {
 	co, p := splitRouterPath(dir)

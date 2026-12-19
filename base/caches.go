@@ -521,7 +521,7 @@ func (c *Caches) path(p string) string { return filepath.Join(c.tree, filepath.F
 // snapshot began and its Capture identity, so listing its parent never waits
 // for the copy. A parent listing can also describe an already copied file
 // root; accessing its content still waits for the snapshot to finish.
-func (c *Caches) lstat(p, root string, n uint32, listing bool) (os.FileInfo, error) {
+func (c *Caches) lstat(p, root string, n uint32, access rootAccess) (os.FileInfo, error) {
 	<-c.listed
 	r, ok := c.roots[root]
 	if !ok {
@@ -530,7 +530,10 @@ func (c *Caches) lstat(p, root string, n uint32, listing bool) (os.FileInfo, err
 	if p == root && r.Mode.IsDir() {
 		return capturedInfo{name: path.Base(p), mode: r.Mode, mtime: r.Mtime, id: captureID(n)}, nil
 	}
-	if !listing {
+	if access == probeRoot {
+		return c.files.lstat(p, nil)
+	}
+	if access == lookupEntry {
 		<-c.done
 	}
 	if p != root && (!r.Mode.IsDir() || !c.dirsBelow(root, p)) {

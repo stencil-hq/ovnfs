@@ -83,6 +83,21 @@ func TestThreeLayerMerge(t *testing.T) {
 	}
 }
 
+func TestRemoveMergedDirectory(t *testing.T) {
+	f := stackFixture(t)
+	for _, p := range []string{"d", "opaque", "through"} {
+		if err := f.Remove(p); !errors.Is(err, syscall.ENOTEMPTY) {
+			t.Fatalf("remove %s with visible layer children: %v", p, err)
+		}
+	}
+	// Whiteouts above an opaque layer hide its last visible children.
+	for _, p := range []string{"opaque/top", "opaque/mid", "opaque", "through/top", "through"} {
+		must(t, f.Remove(p))
+	}
+	assertGone(t, f, "opaque")
+	assertGone(t, f, "through")
+}
+
 // TestCopyUpEveryLevel preserves data and metadata from each possible source.
 func TestCopyUpEveryLevel(t *testing.T) {
 	for _, p := range []string{"d/top", "d/mid", "d/low", "d/base"} {

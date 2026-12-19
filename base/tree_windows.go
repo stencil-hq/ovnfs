@@ -6,7 +6,33 @@ import (
 	"sync/atomic"
 
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
+	"github.com/stencil-hq/ovnfs/internal/search/fsys"
 )
+
+// dirHasChild keeps the native listing's NT change times and reparse-point
+// handling. As on Unix, only a folder entry (shown != nil) may disappear.
+func dirHasChild(dir string, visible func(string) bool, shown func(os.FileInfo) bool) (bool, error) {
+	entries, err := fsys.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if !visible(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			if shown != nil && os.IsNotExist(err) {
+				continue
+			}
+			return false, err
+		}
+		if shown == nil || shown(info) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 // tree is a cache snapshot's tree directory. Windows has no lookups relative
 // to an open directory in its file API, so it resolves full paths below dir.

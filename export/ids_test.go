@@ -6,8 +6,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -377,6 +380,53 @@ func TestPathFollowsChanges(t *testing.T) {
 	if p, ok := nodes.Path(ids["app/dir/sub/file"]); ok {
 		t.Fatalf("file removed behind the export resolves to %q", p)
 	}
+}
+
+// A failed directory operation must not grant a handle to an unseen
+// cache entry. A real listing must still make that handle resolvable.
+func TestNonemptyCacheDoesNotIssueHandles(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux resolves cache inodes solely through remembered names")
+	}
+	f := newStack(t, map[string]string{"node_modules/pkg/unseen": "old"})
+	f.create(t, "app")
+	nodes := f.export.Nodes()
+	if err := nodes.MkdirAll("app/src", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const dir = "app/node_modules/pkg"
+	sidecar, err := nodes.Create(dir + "/._unseen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sidecar.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(filepath.Join(f.lower, "node_modules", "pkg", "unseen"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Get the inode from the host, without a lookup through the checkout.
+	id := nodes.IDOf(dir+"/unseen", info)
+	for _, op := range []func() error{
+		func() error { return nodes.Remove(dir) },
+		func() error { return nodes.Rename("app/src", dir) },
+	} {
+		if err := op(); !errors.Is(err, syscall.ENOTEMPTY) {
+			t.Fatalf("nonempty directory: %v", err)
+		}
+		if p, ok := nodes.Path(id); ok {
+			t.Fatalf("failed operation issued a handle for %q", p)
+		}
+	}
+	if _, err := nodes.Lstat(dir + "/._unseen"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := nodes.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "unseen" {
+		t.Fatalf("listing: %v, %v", entries, err)
+	}
+	resolves(t, nodes, id, dir+"/unseen")
 }
 
 // TestVanishedCacheHandleNFS exercises a client holding NFSv3 handles of

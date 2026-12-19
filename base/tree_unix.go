@@ -3,6 +3,7 @@
 package base
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,6 +11,41 @@ import (
 	"github.com/stencil-hq/ovnfs/internal/search/fsys"
 	"golang.org/x/sys/unix"
 )
+
+// dirHasChild reads names in small batches, stating only candidates relative
+// to the open directory. In the folder (shown != nil), an entry can disappear
+// between listing and stat; in a snapshot that is an error.
+func dirHasChild(dir string, visible func(string) bool, shown func(os.FileInfo) bool) (bool, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	for {
+		names, err := f.Readdirnames(32)
+		if err == io.EOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		for _, name := range names {
+			if !visible(name) {
+				continue
+			}
+			info, err := fsys.Lstatat(int(f.Fd()), name)
+			if err != nil {
+				if shown != nil && os.IsNotExist(err) {
+					continue
+				}
+				return false, err
+			}
+			if shown == nil || shown(info) {
+				return true, nil
+			}
+		}
+	}
+}
 
 // tree is a cache snapshot's tree directory, held open so that lookups below
 // it resolve relative to it (fstatat, openat, readlinkat): the snapshot's

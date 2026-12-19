@@ -822,11 +822,139 @@ func TestLocateListedCacheHardlinkAfterWhiteout(t *testing.T) {
 	if err := f.Remove("moved/deps/a"); err != nil {
 		t.Fatal(err)
 	}
+	if err := f.Remove("moved/deps"); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("remove with one hard link still visible = %v", err)
+	}
 	if p, ok := f.Locate(ids["moved/deps/a"]); ok {
 		t.Fatalf("a removed name's handle resolves to %s", p)
 	}
 	if p, ok := f.Locate(ids["moved/deps/b"]); !ok || p != "moved/deps/b" {
 		t.Fatalf("the other name's handle resolves to %q, %v", p, ok)
+	}
+}
+
+// A failed rmdir must not make an unobserved file addressable, or forget
+// handles a client already holds when the folder takes their files away.
+func TestRemoveFencedDirectory(t *testing.T) {
+	repo, dir := repository(t)
+	deps := filepath.Join(dir, "target", "deps")
+	for _, name := range []string{"known", "unseen", "masked", ".wh.reserved"} {
+		writeTestFile(t, filepath.Join(deps, name), "old")
+	}
+	b, _ := createTestBase(t, repo, nil)
+	c := b.TakeCaches("c1")
+	<-c.walked
+	f, err := overlay.New(t.TempDir(), nil, b.Bottom(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Lstat("target/deps/known")
+	if err != nil {
+		t.Fatal(err)
+	}
+	known, ok := ident.Of(info)
+	if !ok {
+		t.Fatal("looked-up file has no identity")
+	}
+	// Obtain the other identity without looking it up in this snapshot.
+	other := b.TakeCaches("c2")
+	<-other.walked
+	info, err = b.Bottom(other).Lstat("target/deps/unseen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unseen, ok := ident.Of(info)
+	if !ok {
+		t.Fatal("unobserved file has no identity")
+	}
+	if err := f.Remove("target/deps"); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("remove nonempty directory = %v", err)
+	}
+	if runtime.GOOS == "linux" {
+		if p, ok := f.Locate(unseen); ok {
+			t.Fatalf("rmdir registered an unobserved file at %q", p)
+		}
+	}
+	if err := f.Rename("target", "moved"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"known", "unseen"} {
+		if err := os.Remove(filepath.Join(deps, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, filepath.Join(deps, "new"), "after the fence")
+	if p, _, ok := f.Vanished(unseen); ok {
+		t.Fatalf("rmdir remembered unobserved file %q", p)
+	}
+	if p, _, ok := f.Vanished(known); !ok || p != "moved/deps/known" {
+		t.Fatalf("lost previous handle: Vanished = %q, %v", p, ok)
+	}
+	// A new link moves ctime past the fence, but not the recorded bytes.
+	if runtime.GOOS != "windows" {
+		if err := os.Link(filepath.Join(deps, "masked"), filepath.Join(dir, "alias")); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Remove("moved/deps"); !errors.Is(err, syscall.ENOTEMPTY) {
+			t.Fatalf("remove with a held file under a redirect = %v", err)
+		}
+	}
+	if err := f.Remove("moved/deps/masked"); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(deps, 0); err != nil {
+			t.Fatal(err)
+		}
+		err := f.Remove("moved/deps")
+		if restore := os.Chmod(deps, 0o755); restore != nil {
+			t.Fatal(restore)
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("remove over unreadable bottom = %v, want permission error", err)
+		}
+	}
+	if err := f.Remove("moved/deps"); err != nil {
+		t.Fatalf("only whiteouted, reserved and post-fence names remain: %v", err)
+	}
+}
+
+// TestRemoveLocalDirectory checks both live and copied local roots and a
+// captured source directory whose child has disappeared from the folder.
+func TestRemoveLocalDirectory(t *testing.T) {
+	repo, dir := repository(t)
+	writeTestFile(t, filepath.Join(dir, "local", "item"), "data")
+	writeTestFile(t, filepath.Join(dir, "src", ".env"), "data")
+	b, _ := createTestBase(t, repo, func(_ *Config, o *source.Options) {
+		prepend(t, o, "local dir & local")
+	})
+	if err := os.Remove(filepath.Join(dir, "src", "nested.txt")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"c1", VirtualCachesPrefix + "2"} {
+		c := b.TakeCaches(id)
+		c.Wait()
+		f, err := overlay.New(t.TempDir(), nil, b.Bottom(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{"src", "local"} {
+			if err := f.Remove(path); !errors.Is(err, syscall.ENOTEMPTY) {
+				t.Fatalf("%s: remove %s = %v, want ENOTEMPTY", id, path, err)
+			}
+		}
+		if err := f.Remove("src/nested.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Remove("src"); !errors.Is(err, syscall.ENOTEMPTY) {
+			t.Fatalf("%s: remove over a local file root = %v", id, err)
+		}
+		if err := f.Remove("local/item"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Remove("local"); err != nil {
+			t.Fatalf("%s: remove masked local dir: %v", id, err)
+		}
 	}
 }
 
@@ -1009,6 +1137,42 @@ func BenchmarkCacheRootReadDir(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkRemoveCacheDir rejects rmdir of a wide fenced directory. Run with
+// -benchtime=1x to include the first registrations of any child identities.
+func BenchmarkRemoveCacheDir(b *testing.B) {
+	repo, dir := repository(b)
+	const deps = "target/debug/deps"
+	const count = 512
+	upper := b.TempDir()
+	for i := range count {
+		name := fmt.Sprintf("libdependency-%05d.rmeta", i)
+		writeTestFile(b, filepath.Join(dir, deps, name), "x")
+		if i != count-1 {
+			writeTestFile(b, filepath.Join(upper, deps, ".wh."+name), "")
+		}
+	}
+	base, _ := createTestBase(b, repo, nil)
+	for _, tc := range []struct{ name, upper string }{{"bottom", b.TempDir()}, {"masked", upper}} {
+		b.Run(tc.name, func(b *testing.B) {
+			cache := base.TakeCaches("c_" + tc.name)
+			<-cache.walked
+			f, err := overlay.New(tc.upper, nil, base.Bottom(cache), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := f.MkdirAll("warm", 0o755); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := f.Remove(deps); !errors.Is(err, syscall.ENOTEMPTY) {
+					b.Fatalf("rmdir = %v, want ENOTEMPTY", err)
+				}
+			}
+		})
+	}
 }
 
 // TestFencedVanishedRemembersPreFenceMetadata verifies that a cache-root file

@@ -159,6 +159,14 @@ func (n *nodeFS) retryWithoutSidecars(dir string, notEmpty error, retry func() e
 // directory is empty and rmdir must succeed. It returns false and no error
 // when dir holds a visible entry, and the first listing or removal error.
 func (n *nodeFS) dropAppleDouble(dir string) (bool, error) {
+	// Most ENOTEMPTY replies have nothing to do with sidecars. Do not
+	// register every file in a cache merely to reject the retry.
+	visible, err := n.rt.hasVisibleChild(dir)
+	if err != nil || visible {
+		return false, err
+	}
+	// Recheck the whole listing before deleting anything: the directory
+	// may have gained a visible child since the probe.
 	infos, err := n.Filesystem.ReadDir(dir)
 	if err != nil {
 		return false, err

@@ -32,6 +32,13 @@ type Bottom interface {
 	Locate(id ident.ID) (string, bool)
 }
 
+// ChildFinder is implemented by a bottom that can check a directory without
+// handing out its children's identities. HasChild reports whether any name
+// ReadDir would list passes visible, with the same errors for the directory.
+type ChildFinder interface {
+	HasChild(p string, visible func(string) bool) (bool, error)
+}
+
 // AliasLocator is implemented by a bottom that can give a file several
 // names. When its first answer to Bottom.Locate is hidden, the overlay
 // tries the others with their merged visibility (including redirects).

@@ -167,6 +167,26 @@ func (v bottom) shows(p, host string, info os.FileInfo) bool {
 	return v.c.fence.shows(host, info) || v.c.held(p, host, info, nil)
 }
 
+// folderHasChild applies the same volume and fence checks as liveDir and
+// fencedDir, but a name the overlay masks needs no metadata or held-file sum.
+func (v bottom) folderHasChild(p string, e entry, visible func(string) bool) (bool, error) {
+	f := v.c.fence
+	if e.fenced && f.at == 0 || e.live && f.volume == 0 {
+		return false, nil
+	}
+	found, err := dirHasChild(e.host, visible, func(info os.FileInfo) bool {
+		if e.live {
+			return onVolume(info, f.volume)
+		}
+		host := filepath.Join(e.host, info.Name())
+		return v.shows(p+"/"+info.Name(), host, hostfile.Linked(info, host))
+	})
+	if err != nil {
+		return false, inView("readdir", p, err)
+	}
+	return found, nil
+}
+
 // fencedDir lists directory p, at or below a cache root: the folder's
 // entries the view's fence shows, sorted by name.
 func (v bottom) fencedDir(p string) ([]os.FileInfo, error) {
