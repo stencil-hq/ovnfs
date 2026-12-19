@@ -22,7 +22,7 @@ func benchDir(d int) string { return fmt.Sprintf("node_modules/pkg%04d", d) }
 
 // benchWalk records every directory with its files changed at ctime, as a
 // walk begun at s that keeps the rows of the fence at benchFence does: a
-// write for every walkWrite directories and files.
+// write for every walkWrite directories and files, then the pages let go.
 func benchWalk(b *testing.B, l *ledger, folder int, ctime, s int64) {
 	var found []foundDir
 	pending := 0
@@ -30,6 +30,7 @@ func benchWalk(b *testing.B, l *ledger, folder int, ctime, s int64) {
 		if err := l.write(found, s, []int64{benchFence}); err != nil {
 			b.Error(err)
 		}
+		l.unmap()
 		found, pending = found[:0], 0
 	}
 	for d := range benchDirs {
