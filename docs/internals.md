@@ -786,6 +786,16 @@ burst. `ovnfs status` shows the Go heap (live, in use, held from the OS) and the
 process footprint the OS charges (`heap_live`, `heap_in_use`, `go_held`,
 `footprint` in JSON).
 
+`ovnfs status --memory` lists live checkouts by write charge, then by full
+upper index entries. The charge includes file overhead and allocated capacity
+once per file, not per hard link. Cold names are directory entries cached for
+lookup. Shared cache snapshots and frozen layers have their own rows; a layer
+with no checkout can still be retained by a snapshot. Path bindings, fence
+records and index entries are counts. Manifest bytes are compressed lengths.
+These figures do not partition RSS. A busy count was skipped, not zero;
+samples can differ from the totals if writes were in flight. Add `--json` for
+the full checkout lists in `memory_detail`. Plain `status` omits this field.
+
 NFSv3 READDIRPLUS keeps the names from the first page but must not return an
 old size or mode after a write. A regular-file WRITE or SETATTR stamps a
 bucket keyed by file id: continuations restat entries in changed buckets,

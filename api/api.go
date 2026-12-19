@@ -28,10 +28,11 @@ var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob"
 // "fork.session" (ForkArgs.Session), "rm.if_id" (RmArgs.IfID),
 // "rm.if_touched" (RmArgs.IfTouched), "drop.if_unused" (DropArgs.IfUnused,
 // with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls),
-// and "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch).
+// "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch),
+// and "status.memory" (StatusArgs.Memory).
 var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snapshots", "prune.sticky_snapshots", "stop.keep_mount",
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
-	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice}
+	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice, "status.memory"}
 
 // FeatureTouchSplice advertises binary post-merge splice batches to the local omp daemon.
 const FeatureTouchSplice = "touch.splice"
@@ -120,6 +121,11 @@ type Rule struct {
 	Origin string `json:"origin"` // "builtin:3", ".o2/ovnfs.yml:6", "flag"
 }
 
+// StatusArgs opts in to the more detailed accounting of live checkouts.
+type StatusArgs struct {
+	Memory bool `json:"memory,omitempty"`
+}
+
 // Status describes the running daemon. Version is the admin protocol generation;
 // BuildVersion is the daemon's module version, not the CLI's.
 type Status struct {
@@ -146,6 +152,9 @@ type Status struct {
 	HeapInUse    int64   `json:"heap_in_use"`             // Go heap spans holding objects: live, not yet collected garbage and fragmentation
 	GoHeld       int64   `json:"go_held"`                 // memory the Go runtime holds from the OS (heap, stacks, metadata), minus what it returned
 	Footprint    int64   `json:"footprint"`               // process memory as the OS charges it (macOS phys_footprint, Linux RssAnon+VmSwap, Windows private bytes); 0 where unknown
+
+	// MemoryDetail is present only for a status request with memory=true.
+	MemoryDetail *MemoryReport `json:"memory_detail,omitempty"`
 	// Warnings name host settings that slow the mount down, each with its fix.
 	Warnings []string `json:"warnings,omitempty"`
 }

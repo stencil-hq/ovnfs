@@ -92,6 +92,15 @@ func (c *Caches) name(p string) (ident.ID, bool) {
 	return id, true
 }
 
+// LocatorEntries counts retained bindings of State and Named identities
+// to paths, including aliases. It does not walk the paths.
+func (c *Caches) LocatorEntries() int64 {
+	c.namesMu.RLock()
+	n := len(c.names)
+	c.namesMu.RUnlock()
+	return int64(n) + c.locator.entries()
+}
+
 // named returns the view path Named identity id was handed out for.
 func (c *Caches) named(id ident.ID) (string, bool) {
 	c.namesMu.RLock()

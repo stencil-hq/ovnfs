@@ -213,6 +213,24 @@ func (mem *Memory) Usage() (used, limit int64) {
 	return mem.used, mem.limit
 }
 
+// WriteBytes counts this upper's share of its write budget. File overhead
+// and buffer capacity are charged once even if a file has several names.
+func (f *FS) WriteBytes() int64 {
+	if f.mem == nil {
+		return 0
+	}
+	f.mem.mu.Lock()
+	defer f.mem.mu.Unlock()
+	return f.writeBytes
+}
+
+// charge adjusts a file's share of the budget. The caller holds mem.mu.
+func (mem *Memory) charge(m *memFile, delta int64) {
+	mem.used += delta
+	m.owner.writeBytes += delta
+	m.charged += delta
+}
+
 // touch marks m as the most recently used file.
 func (mem *Memory) touch(m *memFile) {
 	mem.mu.Lock()
@@ -226,8 +244,7 @@ func (mem *Memory) touch(m *memFile) {
 // uncharge returns n of m's bytes after its data shrank.
 func (mem *Memory) uncharge(m *memFile, n int64) {
 	mem.mu.Lock()
-	mem.used -= n
-	m.charged -= n
+	mem.charge(m, -n)
 	mem.mu.Unlock()
 }
 
@@ -245,8 +262,7 @@ func (mem *Memory) release(m *memFile) {
 			mem.lastErr = nil
 		}
 	}
-	mem.used -= m.charged
-	m.charged = 0
+	mem.charge(m, -m.charged)
 	mem.mu.Unlock()
 }
 
@@ -431,8 +447,7 @@ func (f *FS) admit(m *memFile, n int64) bool {
 			return false
 		}
 		if n <= mem.limit-mem.used {
-			mem.used += n
-			m.charged += n
+			mem.charge(m, n)
 			if m.elem == nil {
 				m.elem = mem.lru.PushFront(m)
 			} else {

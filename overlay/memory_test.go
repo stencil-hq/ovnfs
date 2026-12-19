@@ -182,6 +182,9 @@ func TestMemoryEvictsAcrossOverlays(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.upper, "f0")); err != nil {
 		t.Fatalf("the coldest file of the other overlay did not spill: %v", err)
 	}
+	if used, _ := budget.Usage(); a.WriteBytes()+b.WriteBytes() != used || b.WriteBytes() == 0 {
+		t.Fatalf("after eviction: a=%d, b=%d, budget=%d", a.WriteBytes(), b.WriteBytes(), used)
+	}
 	if !b.Unflushed() {
 		t.Fatal("the newest files left memory")
 	}
