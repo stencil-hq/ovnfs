@@ -236,6 +236,10 @@ func Open(c Config) (*Registry, error) {
 	// Without folder events, captures are not reused and every checkout takes
 	// its own cache snapshot (see useCaches).
 	if r.watcher, err = watch.New(r.folderChanged); err == nil {
+		if s, ok := any(r.watcher).(interface{ SetSkip(func(string) bool) }); ok {
+			s.SetSkip(r.watchSkip)
+			r.shallow = true
+		}
 		r.watchWake = make(chan struct{}, 1)
 		r.workers.Add(2)
 		go r.watchFolders()

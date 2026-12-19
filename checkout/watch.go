@@ -88,7 +88,11 @@ func (r *Registry) watchFolders() {
 		for root := range r.folders {
 			want[root] = true
 		}
+		changed := r.setSkips(want)
 		r.mu.RUnlock()
+		if s, ok := any(r.watcher).(interface{ SkipNow() }); ok && changed {
+			s.SkipNow()
+		}
 		for dir := range r.watched {
 			if !want[dir] {
 				r.watcher.Remove(dir)
@@ -119,6 +123,9 @@ func (r *Registry) watchFolder(dir string) bool {
 
 // addWatchLocked gives the watcher dir; r.watchMu is held.
 func (r *Registry) addWatchLocked(dir string) {
+	if r.shallow {
+		r.skipFolder(dir)
+	}
 	if err := r.watcher.Add(dir); err != nil {
 		r.enqueueNotice(baseNotice{fault: "watch " + dir + ": " + err.Error()})
 		return

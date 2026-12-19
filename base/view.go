@@ -529,6 +529,10 @@ func (b *Base) Affects(p string) bool {
 	return root == "" || class == ""
 }
 
+// Fenced reports whether the base has cache roots read through a time fence,
+// the ones whose changes a snapshot taken after them shows.
+func (b *Base) Fenced() bool { return len(b.fencedRoots) > 0 }
+
 // nextPrefixEnd returns the end of the root-relative clean path p's component
 // that starts after offset from (the next slash or len(p)), so p[:end] is the
 // next prefix without building it.

@@ -165,7 +165,9 @@ then install their own.
 
 A checkout opened after the folder changed at those paths gets a newer
 snapshot; one opened while they did not change, as the folder watcher reports
-it, shares the newest. A snapshot goes once no checkout uses it.
+it, shares the newest. On Linux the watcher does not look below a cache
+directory, so every checkout of a folder that has one gets a snapshot of its
+own. A snapshot goes once no checkout uses it.
 
 Cache paths are served only from a folder on the state's volume (`--state`),
 whose files the checkout's file ids can name; a folder elsewhere gets its
