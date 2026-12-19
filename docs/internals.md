@@ -350,6 +350,12 @@ at, below or above an affected root since the newest began; checkouts opened
 meanwhile share the newest, and a checkout records its snapshot's id in
 `state.json` (`caches`). A snapshot no checkout uses is moved to the trash by
 garbage collection, and one on disk no checkout names by the next start.
+On Linux the watcher keeps one watch for a cache root and none below it,
+where inotify would cost one for every directory of a `node_modules`
+(`checkout/watchskip.go`). It then cannot say that a cache root did not
+change, so a base with cache roots takes a snapshot for every checkout it
+opens: its local roots and one walk of the folder's ledger, which reads only
+the files that changed.
 
 **Local roots are virtual by default** (`local: virtual`, persisted in
 the snapshot ID prefix `cv_`). Nothing is copied or cloned and no tree or lock

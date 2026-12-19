@@ -225,9 +225,12 @@ type Registry struct {
 	closeErr     error
 	watcher      *watch.Watcher // nil where folder events are unsupported
 	watchWake    chan struct{}
-	watchMu      sync.Mutex              // held while the watched folder set changes
-	watched      map[string]bool         // watchMu: folders the watcher was given
-	folders      map[string]*reuseFolder // r.mu: folders whose creates reuse captures, by source root
+	watchMu      sync.Mutex                          // held while the watched folder set changes
+	watched      map[string]bool                     // watchMu: folders the watcher was given
+	skipMu       sync.Mutex                          // guards skips; the watcher's own lock is held when it reads them
+	skips        map[string][]map[string]rules.Class // canonical folder -> roots of each base on it, for watchSkip
+	shallow      bool                                // the watcher leaves deep cache directories unwatched (see watchSkip)
+	folders      map[string]*reuseFolder             // r.mu: folders whose creates reuse captures, by source root
 	rootsMu      sync.Mutex
 	roots        map[string]string        // rootsMu: folders a create named, by their resolved source root
 	resolving    map[string]chan struct{} // rootsMu: folders being resolved, closed when done

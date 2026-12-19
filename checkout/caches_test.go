@@ -75,7 +75,7 @@ func TestCacheSnapshotsIsolateCheckouts(t *testing.T) {
 	}
 
 	// Checkouts opened while the folder does not change share one snapshot.
-	if f.reg.watcher != nil && f.reg.watcher.Covers(root) && f.reg.watcher.Sync() == nil {
+	if f.reg.watcher != nil && !f.reg.shallow && f.reg.watcher.Covers(root) && f.reg.watcher.Sync() == nil {
 		f.reg.mu.RLock()
 		b := f.reg.checkouts["b"].base
 		f.reg.mu.RUnlock()
@@ -96,6 +96,51 @@ func TestCacheSnapshotsIsolateCheckouts(t *testing.T) {
 		_, _, onDisk := f.checkoutCaches("b")
 		return !slices.Contains(onDisk, first) && slices.Contains(onDisk, second)
 	})
+}
+
+// TestDeepCacheChangesReachTheNextCheckout changes a file deeper in a cache
+// root than the folder watcher follows, which reports nothing: a checkout
+// opened afterwards still reads the new bytes, from a snapshot of its own.
+func TestDeepCacheChangesReachTheNextCheckout(t *testing.T) {
+	f := newFixture(t)
+	deep := "target/a/b/c/lib.js"
+	dir := folder(t, map[string]string{"src/main": "one", deep: "old", "target/a/top.js": "top"})
+	f.newCheckout(dir, "a", "cache dir & target")
+	first, root, _ := f.checkoutCaches("a")
+	if f.reg.shallow {
+		// The folder's watch was added before its base existed; the watch loop
+		// drops the deep directories once it knows the base's roots.
+		eventually(t, "the watch loop did not learn the base's roots", func() bool {
+			f.reg.skipMu.Lock()
+			defer f.reg.skipMu.Unlock()
+			return len(f.reg.skips) > 0
+		})
+		real, err := filepath.EvalSymlinks(filepath.Join(root, "target/a/b/c"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if top := filepath.Join(root, "target"); !f.reg.watchSkip(real) || f.reg.watchSkip(top) {
+			t.Errorf("watchSkip: %v below the cache root, %v at it", f.reg.watchSkip(real), f.reg.watchSkip(top))
+		}
+		any(f.reg.watcher).(interface{ SkipNow() }).SkipNow()
+	}
+	write(t, filepath.Join(dir, deep), "newer")
+	if f.reg.watcher != nil {
+		if err := f.reg.watcher.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.newCheckout(dir, "b", "cache dir & target")
+	second, _, _ := f.checkoutCaches("b")
+	if got := f.read("b", deep); got != "newer" {
+		t.Errorf("b: %s = %q, want newer", deep, got)
+	}
+	if f.reg.shallow && second == first {
+		t.Error("b shares the older snapshot, though deep cache changes are not watched")
+	}
+	if got := f.read("a", deep); got != "<absent>" {
+		t.Errorf("a: %s = %q after the change, want it to stay gone", deep, got)
+	}
 }
 
 // TestCheckoutOwnsWhatItChangedBelowACacheRoot checks that a cache file a
