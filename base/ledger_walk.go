@@ -168,6 +168,7 @@ func (l *ledger) walk(batch []*Caches) {
 	err = w.write()
 	if err == nil && ended {
 		err = l.sweep(roots, s, w.live)
+		l.unmap()
 	}
 	if err != nil {
 		l.report("writing the cache ledger: " + err.Error())
@@ -337,6 +338,7 @@ func (w *ledgerWalk) write() error {
 		return nil
 	}
 	err := w.l.write(w.found, w.s, w.live)
+	w.l.unmap() // of what the walk read since its last write
 	clear(w.found)
 	w.found, w.pending = w.found[:0], 0
 	return err
