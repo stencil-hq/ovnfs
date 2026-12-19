@@ -11,6 +11,39 @@ import (
 	"time"
 )
 
+func TestBusyPathComponents(t *testing.T) {
+	var f FS
+	op := f.begin("work/dir", "work/renamed")
+	for _, p := range []string{"", "work", "work/dir", "work/dir/item", "work/renamed/item"} {
+		if f.busy(p) != op {
+			t.Errorf("%q missed a conflicting operation", p)
+		}
+	}
+	for _, p := range []string{"wor", "work/di", "work/directory", "work/else", "work/rename"} {
+		if f.busy(p) != nil {
+			t.Errorf("%q conflicts across a partial component", p)
+		}
+	}
+}
+
+func BenchmarkBusyPaths(b *testing.B) {
+	for _, n := range []int{1, 32} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			var f FS
+			for i := range n {
+				f.begin(fmt.Sprintf("project/node_modules/.pnpm/package-%d/node_modules/lib/index.js", i))
+			}
+			const p = "project/node_modules/.pnpm/another-package/node_modules/lib/index.js"
+			b.ReportAllocs()
+			for b.Loop() {
+				if f.busy(p) != nil {
+					b.Fatal("unrelated names conflict")
+				}
+			}
+		})
+	}
+}
+
 // TestDirTimesStayInIndexUntilSettled checks that memory name changes stamp
 // a directory in the index without touching the host, and that Flush and
 // Cool write the index's time to the host before anything reads it there.
