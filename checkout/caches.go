@@ -51,7 +51,10 @@ func (r *Registry) useCaches(b *baseRecord) (*base.Caches, error) {
 	r.cachesMu.Lock()
 	defer r.cachesMu.Unlock()
 	bc := &b.caches
-	if bc.newest == nil || bc.stale || r.watcher == nil || !r.watcher.Covers(m.Dir) {
+	// Deep cache directories are not watched (see watchSkip), so a fenced
+	// base's newest snapshot is not known to be current: take one now, which
+	// costs its local roots and a metadata walk.
+	if bc.newest == nil || bc.stale || r.watcher == nil || !r.watcher.Covers(m.Dir) || r.shallow && b.view.Fenced() {
 		prefix := base.VirtualCachesPrefix
 		if r.config.FrozenLocal {
 			prefix = "c_"

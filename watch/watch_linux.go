@@ -43,6 +43,11 @@ type Watcher struct {
 	syncs []chan bool      // Sync calls waiting for the queue to be read, answered true once it was
 
 	reader chan struct{} // closed when read returns
+
+	// skip, set before the first Add, names directories below a top that are
+	// not watched; it runs with the watcher locked and must not wait for it.
+	skip func(path string) bool
+	made uint64 // counts the directories visit started watching
 }
 
 // node is a watched directory.
@@ -72,6 +77,44 @@ func New(fn func(changes []Change)) (*Watcher, error) {
 	w.init(w, fn)
 	go w.read()
 	return w, nil
+}
+
+// SetSkip makes the watcher leave unwatched the directories below an added
+// directory that skip reports; call it before the first Add. A change in a
+// skipped directory is never reported, and one to its parent is.
+func (w *Watcher) SetSkip(skip func(path string) bool) {
+	w.mu.Lock()
+	w.skip = skip
+	w.mu.Unlock()
+}
+
+// SkipNow applies the skip function anew below every top, for a rule that
+// changed after the top was added: it stops watching the directories the rule
+// now skips and watches those it no longer does. A top that gained watches is
+// reported wholly changed, since what changed in them unwatched went unseen.
+func (w *Watcher) SkipNow() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.skip == nil || w.closed || w.err != nil {
+		return
+	}
+	w.gen++
+	for k, n := range w.tops {
+		if n == nil {
+			continue
+		}
+		before := w.made
+		m, err := w.visit(nil, k, k, false, true)
+		if m != nil && m != n {
+			w.prune(n)
+			w.tops[k] = m
+		}
+		if err != nil {
+			w.lose(k)
+		} else if w.made != before {
+			w.report([]event{{k, rescan}})
+		}
+	}
 }
 
 // Add watches dir recursively; adding a watched dir again is a no-op. It fails
@@ -352,6 +395,9 @@ func (w *Watcher) descend(parent *node, name, path string) {
 // the directory's node, if watched, and any error but one showing that a
 // directory below a top vanished or is unreadable.
 func (w *Watcher) visit(parent *node, name, path string, report, rescan bool) (*node, error) {
+	if parent != nil && w.skip != nil && w.skip(path) {
+		return nil, nil
+	}
 	wd, n, err := w.addWatch(path)
 	if err != nil {
 		if parent != nil && skippable(err) {
@@ -363,6 +409,7 @@ func (w *Watcher) visit(parent *node, name, path string, report, rescan bool) (*
 	case n == nil:
 		n = &node{wd: wd}
 		w.wds[wd] = n
+		w.made++
 	case n.above(parent):
 		return nil, nil // a bind mount looping back into the tree
 	case !rescan:
