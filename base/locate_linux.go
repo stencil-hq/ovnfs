@@ -17,7 +17,8 @@ type locator struct {
 // looked up at view path p.
 func (l *locator) seen(info os.FileInfo, p string) {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		l.memo.put(st.Ino, p)
+		dir, name := splitView(p)
+		l.memo.put(st.Ino, dir, name)
 	}
 }
 
@@ -25,7 +26,7 @@ func (l *locator) seen(info os.FileInfo, p string) {
 // a kernel that lists a directory names its entries by id afterwards.
 func (l *locator) listed(info os.FileInfo, dir string) {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		l.memo.put(st.Ino, dir+"/"+info.Name())
+		l.memo.put(st.Ino, dir, info.Name())
 	}
 }
 

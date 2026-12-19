@@ -42,22 +42,35 @@ func (i hostInfo) Identity() ident.ID { return i.id }
 // lookupInfo describes the folder's entry at view path p below a cache or
 // local root, from its lstat data info: with p's Named identity when it is a
 // file of several names, else as the locator does (host: see there).
-func (c *Caches) lookupInfo(info os.FileInfo, host, p string) os.FileInfo {
+func (c *Caches) lookupInfo(info os.FileInfo, host, p string, fenced bool) os.FileInfo {
 	if hardLinked(info) {
 		if id, ok := c.name(p); ok {
+			if fenced {
+				dir, name := splitView(p)
+				c.observe(id, dir, name, info)
+			}
 			return hostInfo{FileInfo: info, id: id}
 		}
+	}
+	if fenced && !info.IsDir() {
+		return c.fencedFile(info, host, p, false)
 	}
 	return c.locator.lookupInfo(info, host, p)
 }
 
 // listedInfo is [Caches.lookupInfo] for an entry of a listing of view
 // directory dir.
-func (c *Caches) listedInfo(info os.FileInfo, host, dir string) os.FileInfo {
+func (c *Caches) listedInfo(info os.FileInfo, host, dir string, fenced bool) os.FileInfo {
 	if hardLinked(info) {
 		if id, ok := c.name(dir + "/" + info.Name()); ok {
+			if fenced {
+				c.observe(id, dir, info.Name(), info)
+			}
 			return hostInfo{FileInfo: info, id: id}
 		}
+	}
+	if fenced && !info.IsDir() {
+		return c.fencedFile(info, host, dir, true)
 	}
 	return c.locator.listedInfo(info, host, dir)
 }

@@ -23,11 +23,12 @@ func (l *locator) listedInfo(info os.FileInfo, _, dir string) os.FileInfo {
 	return info
 }
 
-// rememberFenced records a pre-fence cache-root file's metadata when its State
-// identity is immediately available without an extra syscall.
-func (c *Caches) rememberFenced(p string, info os.FileInfo) os.FileInfo {
+// fencedFile records the State identity and metadata together, using the
+// native stat already supplied by the lookup or listing.
+func (c *Caches) fencedFile(info os.FileInfo, _, view string, listed bool) os.FileInfo {
 	if id, ok := ident.Of(info); ok {
-		c.seen.put(id, p, info)
+		dir, name := viewName(view, info, listed)
+		c.observe(id, dir, name, info)
 	}
 	return info
 }

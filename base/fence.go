@@ -151,10 +151,7 @@ func (v bottom) fenced(p, root string, n uint32) (entry, error) {
 	if p == root {
 		e.info = hostInfo{FileInfo: info, id: captureID(n)}
 	} else {
-		e.info = v.c.lookupInfo(info, host, p)
-		if !info.IsDir() {
-			e.info = v.c.rememberFenced(p, e.info)
-		}
+		e.info = v.c.lookupInfo(info, host, p, true)
 	}
 	return e, nil
 }
@@ -196,11 +193,7 @@ func (v bottom) fencedDir(p string) ([]os.FileInfo, error) {
 			host = filepath.Join(dir, e.Name())
 		}
 		if info = hostfile.Linked(info, host); f.shows(host, info) {
-			li := v.c.listedInfo(info, host, p)
-			if !info.IsDir() {
-				li = v.c.rememberFenced(p+"/"+info.Name(), li)
-			}
-			out = append(out, li)
+			out = append(out, v.c.listedInfo(info, host, p, true))
 			continue
 		}
 		if info.IsDir() {
@@ -208,7 +201,7 @@ func (v bottom) fencedDir(p string) ([]os.FileInfo, error) {
 		}
 		child := p + "/" + info.Name()
 		if v.c.held(child, filepath.Join(dir, e.Name()), info, nil) {
-			out = append(out, v.c.rememberFenced(child, v.c.listedInfo(info, host, p)))
+			out = append(out, v.c.listedInfo(info, host, p, true))
 		}
 	}
 	return out, nil
@@ -235,7 +228,7 @@ func (v bottom) live(p, root string, n uint32) (entry, error) {
 	if p == root {
 		e.info = hostInfo{FileInfo: info, id: captureID(n)}
 	} else {
-		e.info = v.c.lookupInfo(info, host, p)
+		e.info = v.c.lookupInfo(info, host, p, false)
 	}
 	return e, nil
 }
@@ -266,7 +259,7 @@ func (v bottom) liveDir(p string) ([]os.FileInfo, error) {
 			host = filepath.Join(dir, e.Name())
 		}
 		if info = hostfile.Linked(info, host); onVolume(info, vol) {
-			out = append(out, v.c.listedInfo(info, host, p))
+			out = append(out, v.c.listedInfo(info, host, p, false))
 		}
 	}
 	return out, nil

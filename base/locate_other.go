@@ -7,6 +7,8 @@ import "os"
 // locator is empty on hosts with no State identity resolver.
 type locator struct{}
 
+func (*locator) record(_ uint64, _, _ string, p *compactPath) *compactPath { return p }
+
 // seen remembers nothing: see [locator].
 func (*locator) seen(os.FileInfo, string) {}
 

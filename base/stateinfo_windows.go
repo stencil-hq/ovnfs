@@ -57,7 +57,7 @@ type snapshotInfo struct {
 	host   string
 	view   string // the view path, or its parent for a listed entry
 	loc    *locator
-	seen   *fencedMemo
+	seen   *Caches
 	listed bool
 }
 
@@ -70,24 +70,17 @@ func (i snapshotInfo) Identity() ident.ID {
 	}
 	id, ok := i.loc.stateID(ino)
 	if ok {
-		p := i.view
-		if i.listed {
-			p += "/" + i.Name() // only directories below a root use listedInfo
-		}
-		i.loc.memo.put(id.Value(), p)
+		dir, name := viewName(i.view, i.FileInfo, i.listed)
 		if i.seen != nil {
-			i.seen.put(id, p, i.FileInfo)
+			i.seen.observe(id, dir, name, i.FileInfo)
+		} else {
+			i.loc.memo.put(id.Value(), dir, name)
 		}
 	}
 	return id
 }
 
-// rememberFenced attaches c.seen to a Windows snapshotInfo so its pre-fence
-// metadata is recorded only if a frontend actually asks for its identity.
-func (c *Caches) rememberFenced(_ string, info os.FileInfo) os.FileInfo {
-	if si, ok := info.(snapshotInfo); ok {
-		si.seen = &c.seen
-		return si
-	}
-	return info
+// A listing still needs no per-file open until the frontend asks for an ID.
+func (c *Caches) fencedFile(info os.FileInfo, host, view string, listed bool) os.FileInfo {
+	return snapshotInfo{FileInfo: info, host: host, view: view, listed: listed, loc: &c.locator, seen: c}
 }

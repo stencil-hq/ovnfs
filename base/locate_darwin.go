@@ -23,6 +23,8 @@ type locator struct {
 	tree, folder string
 }
 
+func (*locator) record(_ uint64, _, _ string, p *compactPath) *compactPath { return p }
+
 // seen remembers nothing: fsgetpath(2) needs no earlier lookup.
 func (*locator) seen(os.FileInfo, string) {}
 
