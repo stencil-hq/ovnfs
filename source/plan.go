@@ -3,7 +3,9 @@ package source
 import (
 	"context"
 	"fmt"
+	"os"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/stencil-hq/ovnfs/api"
@@ -15,15 +17,28 @@ import (
 // maxPaths bounds the example paths a plan lists per set.
 const maxPaths = 20
 
+// dirReader is optionally implemented by a View to inspect direct children of a directory.
+type dirReader interface {
+	ReadDir(p string) ([]os.DirEntry, error)
+}
+
 // Explain classifies p the way a capture would and reports whether it exists in view.
 // Paths at or below a .git entry belong to the git adapter, and the root's .jj
 // to the jj adapter, not to the rules.
 func Explain(view View, d *Domains, set rules.Set, p string) (rules.Decision, bool) {
+	dec, exists, _ := ExplainWithOptions(view, d, set, p, false)
+	return dec, exists
+}
+
+// ExplainWithOptions is like Explain, honoring assumeDir for missing paths
+// (e.g. a trailing "/" in user input) and reporting non-source child classes
+// when an existing directory itself resolves to source.
+func ExplainWithOptions(view View, d *Domains, set rules.Set, p string, assumeDir bool) (rules.Decision, bool, []string) {
 	p = strings.Trim(path.Clean("/"+p), "/")
-	_, err := view.Lstat(p)
+	info, err := view.Lstat(p)
 	exists := err == nil
 	if IsJJPath(p) {
-		return rules.Decision{Class: rules.Hidden, At: ".jj", Rule: rules.Rule{Class: rules.Hidden, Text: "jj workspace state: each checkout gets a workspace of its own", Origin: "jj adapter"}}, exists
+		return rules.Decision{Class: rules.Hidden, At: ".jj", Rule: rules.Rule{Class: rules.Hidden, Text: "jj workspace state: each checkout gets a workspace of its own", Origin: "jj adapter"}}, exists, nil
 	}
 	if IsGitPath(p) {
 		at := p
@@ -36,9 +51,43 @@ func Explain(view View, d *Domains, set rules.Set, p string) (rules.Decision, bo
 		} else if d.withheld(parent(at)) {
 			class, text = rules.Hidden, "leads outside the folder to a repository that cannot be read"
 		}
-		return rules.Decision{Class: class, At: at, Rule: rules.Rule{Class: class, Text: text, Origin: "git adapter"}}, exists
+		return rules.Decision{Class: class, At: at, Rule: rules.Rule{Class: class, Text: text, Origin: "git adapter"}}, exists, nil
 	}
-	return set.Classify(p, func(prefix string) rules.Facts { return d.Facts(view, prefix, nil) }), exists
+	dec := set.Classify(p, func(prefix string) rules.Facts {
+		var pinfo os.FileInfo
+		if prefix == p {
+			pinfo = info
+		}
+		return d.FactsAsDir(view, prefix, pinfo, assumeDir || prefix != p)
+	})
+	var mixed []string
+	if exists && info.IsDir() && dec.Class == rules.Source {
+		if rd, ok := view.(dirReader); ok {
+			if entries, rdErr := rd.ReadDir(p); rdErr == nil {
+				seen := map[string]bool{}
+				for _, e := range entries {
+					name := e.Name()
+					if name == ".git" || (p == "" && name == ".jj") {
+						continue
+					}
+					child := name
+					if p != "" {
+						child = p + "/" + name
+					}
+					cinfo, _ := e.Info()
+					if r, ok := set.Match(child, d.Facts(view, child, cinfo)); ok && r.Class != rules.Source && !seen[string(r.Class)] {
+						seen[string(r.Class)] = true
+						mixed = append(mixed, string(r.Class))
+						if len(mixed) == 3 {
+							break
+						}
+					}
+				}
+				slices.Sort(mixed)
+			}
+		}
+	}
+	return dec, exists, mixed
 }
 
 // PlanInput is a classified source: a capture of a folder or a checkout's current state.
