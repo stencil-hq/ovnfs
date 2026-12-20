@@ -89,3 +89,34 @@ func mountInfo(dir string) ([]string, bool, error) {
 	}
 	return nil, false, nil
 }
+
+// mountEntries returns all procfs mount records without querying any mounted
+// filesystem.
+func mountEntries() ([]mountEntry, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	var out []mountEntry
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 7 {
+			continue
+		}
+		sep := slices.Index(fields[6:], "-")
+		if sep < 0 {
+			continue
+		}
+		sep += 6
+		if len(fields) < sep+3 {
+			continue
+		}
+		out = append(out, mountEntry{
+			MountPoint: unescape.Replace(fields[4]),
+			FSType:     fields[sep+1],
+			Source:     unescape.Replace(fields[sep+2]),
+		})
+	}
+	return out, nil
+}

@@ -49,7 +49,7 @@ func mountedServer(dir string) (string, error) {
 		// Without a path nfsstat reads every NFS mount from the kernel's
 		// records; with one it waits for the mount's server, which may be
 		// gone or, on a restart, not serve yet.
-		out, err := mountOutput(context.Background(), []string{"/usr/bin/nfsstat", "-f", "JSON", "-m"})
+		out, err := mountOutput(context.Background(), []string{nfsstatBin, "-f", "JSON", "-m"})
 		if err != nil {
 			return "", err
 		}
@@ -89,4 +89,27 @@ func mountRecord(dir string) (unix.Statfs_t, bool, error) {
 		}
 	}
 	return unix.Statfs_t{}, false, nil
+}
+
+// mountEntries returns every cached mount record without issuing I/O to any
+// mounted filesystem.
+func mountEntries() ([]mountEntry, error) {
+	count, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]unix.Statfs_t, count+16)
+	count, err = unix.Getfsstat(entries, unix.MNT_NOWAIT)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mountEntry, 0, count)
+	for _, entry := range entries[:count] {
+		out = append(out, mountEntry{
+			MountPoint: unix.ByteSliceToString(entry.Mntonname[:]),
+			FSType:     unix.ByteSliceToString(entry.Fstypename[:]),
+			Source:     unix.ByteSliceToString(entry.Mntfromname[:]),
+		})
+	}
+	return out, nil
 }
