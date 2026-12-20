@@ -123,6 +123,35 @@ func TestLandKeepsTheFoldersEdits(t *testing.T) {
 	}
 }
 
+// TestLandKeepsEditsTheCheckoutCaptured opens a checkout on the folder as it
+// is, uncommitted edits included. The checkout drops its copy of those edits
+// and commits another change to the same file; landing that commit must keep
+// the folder's edits on top instead of applying the drop to the folder.
+func TestLandKeepsEditsTheCheckoutCaptured(t *testing.T) {
+	isolateGit(t)
+	f := &landFixture{fixture: newFixture(t), work: t.TempDir()}
+	f.dir = folder(t, map[string]string{"a.txt": "one\ntwo\nthree\n", "b.txt": "b\n"})
+	gitRun(t, f.dir, "init", "-q", "-b", "main")
+	gitRun(t, f.dir, "add", "--all")
+	gitRun(t, f.dir, "commit", "-qm", "initial")
+	f.old = gitRun(t, f.dir, "rev-parse", "HEAD")
+	write(t, filepath.Join(f.dir, "a.txt"), "one\ntwo\nthree, the user's\n")
+	if _, err := f.reg.New(t.Context(), api.NewArgs{Dir: f.dir, Name: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	want := f.commit("first", map[string]string{"a.txt": "ONE\ntwo\nthree\n"})
+	reply, err := f.reg.Land(t.Context(), api.LandArgs{Checkout: "work"})
+	if err != nil || reply.Commit != want || reply.Refused || len(reply.Conflicts) != 0 {
+		t.Fatalf("land = %+v, %v", reply, err)
+	}
+	if got := f.folderFile("a.txt"); got != "ONE\ntwo\nthree, the user's\n" {
+		t.Errorf("folder a.txt = %q, want the landed line under the user's edit", got)
+	}
+	if got := gitRun(t, f.dir, "status", "--porcelain"); got != "M a.txt" {
+		t.Errorf("status = %q, want the user's edit only", got)
+	}
+}
+
 // TestLandAfterCheckoutMovesPastCapture distinguishes rebased, inherited
 // changes from dirty folder edits and uncommitted checkout paths.
 func TestLandAfterCheckoutMovesPastCapture(t *testing.T) {
