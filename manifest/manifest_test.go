@@ -334,3 +334,46 @@ func TestKeyHash(t *testing.T) {
 		t.Error("directory key accepted")
 	}
 }
+
+func TestProtectLoadAndLock(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	writeManifest(t, root, "protect:\n  - docs/not-to-do.md\n  - .omp/skills/\n")
+	writeManifest(t, home, "protect:\n  - \"**/skills/\"\n")
+
+	m, err := Load(root, home, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"docs/not-to-do.md", ".omp/skills/", "**/skills/"}
+	if !slices.Equal(m.Protect, want) {
+		t.Fatalf("Protect = %q, want %q", m.Protect, want)
+	}
+	l := m.Lock()
+	if !slices.Equal(l.Protect, want) {
+		t.Fatalf("Lock.Protect = %q, want %q", l.Protect, want)
+	}
+	h1 := l.Hash()
+	l2 := m.Lock()
+	l2.Protect = nil
+	if l2.Hash() == h1 {
+		t.Fatal("Lock.Hash ignores Protect")
+	}
+
+	for _, tt := range []struct {
+		name, body, want string
+	}{
+		{"not a list", "protect: docs/a.md\n", `.o2/ovnfs.yml:1: protect must be a list of path patterns`},
+		{"keyword", "protect:\n  - tracked\n", `.o2/ovnfs.yml:2: invalid protect pattern "tracked"`},
+		{"dir keyword", "protect:\n  - dir\n", `.o2/ovnfs.yml:2: invalid protect pattern "dir"`},
+		{"boolean op", "protect:\n  - a | b\n", `.o2/ovnfs.yml:2: invalid protect pattern "a | b"`},
+		{"size expr", "protect:\n  - size > 10MB\n", `.o2/ovnfs.yml:2: invalid protect pattern "size > 10MB"`},
+		{"empty item", "protect:\n  - \"\"\n", `.o2/ovnfs.yml:2: invalid protect pattern ""`},
+	} {
+		dir := t.TempDir()
+		writeManifest(t, dir, tt.body)
+		_, err := Load(dir, "", nil)
+		if err == nil || !strings.HasPrefix(err.Error(), tt.want) {
+			t.Errorf("%s: err = %v, want prefix %q", tt.name, err, tt.want)
+		}
+	}
+}

@@ -19,13 +19,13 @@ import (
 type configCmd struct {
 	List  configListCmd  `cmd:"" help:"print every setting as KEY=VALUE, the folder's file first"`
 	Get   configGetCmd   `cmd:"" help:"print a key's values as a checkout opened here takes them; exit 1 when unset"`
-	Set   configSetCmd   `cmd:"" help:"set a key; rules, env.setup and cache.ROOT.key take several values"`
+	Set   configSetCmd   `cmd:"" help:"set a key; rules, protect, env.setup and cache.ROOT.key take several values"`
 	Unset configUnsetCmd `cmd:"" help:"remove a key; exit 5 when the file does not set it"`
 	Edit  configEditCmd  `cmd:"" help:"open the file in $VISUAL or $EDITOR, then check that it loads"`
 }
 
 // keyHelp names the keys a config verb accepts.
-const keyHelp = "rules, cache.ROOT.rebuild, cache.ROOT.key, env.image, env.setup, or a daemon setting: state, mount, proto, memory, fsync, blob_cache, atime, allow_other, nfs_io_size, nfs_nointr, nfs_xattrs, git_remotes, git_hooks, local, stale_purge"
+const keyHelp = "rules, protect, cache.ROOT.rebuild, cache.ROOT.key, env.image, env.setup, or a daemon setting: state, mount, proto, memory, fsync, blob_cache, atime, allow_other, nfs_io_size, nfs_nointr, nfs_xattrs, git_remotes, git_hooks, local, stale_purge"
 
 // configScope picks the files a config verb works on. Reads default to both,
 // writes to the folder's file, or the user's for a daemon setting.

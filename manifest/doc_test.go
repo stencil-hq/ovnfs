@@ -217,3 +217,71 @@ func TestLoadHomeThroughSymlink(t *testing.T) {
 		t.Fatalf("Files = %q", m.Files)
 	}
 }
+
+func TestDocProtectConfig(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	writeManifest(t, root, "protect:\n  - docs/not-to-do.md\n")
+	writeManifest(t, home, "protect:\n  - \"**/skills/\"\n")
+
+	docs := Docs(root, home)
+	for _, d := range docs {
+		readDoc(t, d)
+	}
+	settings, err := Resolve("protect", docs...)
+	if err != nil {
+		t.Fatalf("Resolve(protect): %v", err)
+	}
+	var got []string
+	for _, s := range settings {
+		got = append(got, s.File+" "+s.Value)
+	}
+	want := []string{".o2/ovnfs.yml docs/not-to-do.md", "~/.o2/ovnfs.yml **/skills/"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Resolve(protect) = %q, want %q", got, want)
+	}
+
+	d := readDoc(t, FolderDoc(root, home))
+	if err := d.Append("protect", ".omp/skills/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(root, home, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.Protect, []string{"docs/not-to-do.md", ".omp/skills/", "**/skills/"}) {
+		t.Fatalf("Protect after Append = %q", m.Protect)
+	}
+
+	// Refuses saving invalid protect patterns without touching the file.
+	bad := readDoc(t, FolderDoc(root, home))
+	if err := bad.Set("protect", "tracked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bad.Save(); err == nil || !strings.Contains(err.Error(), `invalid protect pattern "tracked"`) {
+		t.Fatalf("Save invalid protect = %v", err)
+	}
+
+	// Append on scalar mentions protect in its error message.
+	if err := bad.Append("env.image", "x"); err == nil || !strings.Contains(err.Error(), "protect") {
+		t.Fatalf("Append scalar err = %v, want protect mentioned", err)
+	}
+
+	// Unset removes protect cleanly.
+	d = readDoc(t, FolderDoc(root, home))
+	if found, err := d.Unset("protect"); err != nil || !found {
+		t.Fatalf("Unset(protect) = %v, %v", found, err)
+	}
+	if err := d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	m, err = Load(root, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Protect) != 0 {
+		t.Fatalf("Protect after Unset = %q", m.Protect)
+	}
+}

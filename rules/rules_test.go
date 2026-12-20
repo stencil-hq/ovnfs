@@ -343,3 +343,106 @@ func TestParseClass(t *testing.T) {
 		t.Error("ParseClass is case-sensitive")
 	}
 }
+
+func TestCompileAndMatchPathPattern(t *testing.T) {
+	invalid := []string{
+		"",
+		"   ",
+		"tracked",
+		"untracked",
+		"ignored",
+		"dir",
+		"cachedir",
+		"venvdir",
+		"secret",
+		"size > 10MB",
+		"size>10MB",
+		"size",
+		"a | b",
+		"a & b",
+		"!docs/not-to-do.md",
+		"(docs/not-to-do.md)",
+		"a b",
+		"/",
+		"a//b",
+		"[unclosed",
+	}
+	for _, pat := range invalid {
+		if err := ValidatePathPattern(pat); err == nil {
+			t.Errorf("ValidatePathPattern(%q) = nil, want error", pat)
+		}
+		if _, err := MatchPath(pat, "docs/a.md", false); err == nil {
+			t.Errorf("MatchPath(%q, ...) = nil error, want error", pat)
+		}
+	}
+
+	cases := []struct {
+		pattern string
+		path    string
+		isDir   bool
+		want    bool
+	}{
+		{"docs/not-to-do.md", "docs/not-to-do.md", false, true},
+		{"docs/not-to-do.md", "sub/docs/not-to-do.md", false, false},
+		{".omp/skills/", ".omp/skills/SKILL.md", false, true},
+		{".omp/skills/", ".omp/skills/deep/a.md", false, true},
+		{".omp/skills/", ".omp/skills", true, true},
+		{".omp/skills/", ".omp/skills", false, false},
+		{".omp/skills/", "other/.omp/skills/SKILL.md", false, false},
+		{"docs/*/", "docs/v1/guide.md", false, true},
+		{"docs/*/", "docs/sub/a.md", false, true},
+		{"docs/*/", "docs/sub", true, true},
+		{"docs/*/", "docs/sub", false, false},
+		{"docs/*/", "docs/guide.md", false, false},
+		{"docs/*/", "docs/v1/nested/a.md", false, true},
+		{"docs/*/", "other/v1/guide.md", false, false},
+		{"*/", "README.md", false, false},
+		{"*/", "sub/README.md", false, true},
+		{"*/", "sub", true, true},
+		{"**/skills/", "skills/SKILL.md", false, true},
+		{"**/skills/", "skills", true, true},
+		{"**/skills/", "skills", false, false},
+		{"**/skills/", "a/b/skills/SKILL.md", false, true},
+		{"**/skills/", ".omp/skills/foo/bar.md", false, true},
+		{"**/skills/", "a/b/not-skills/SKILL.md", false, false},
+		{"skills/", "skills/SKILL.md", false, true},
+		{"skills/", "skills", true, true},
+		{"skills/", "skills", false, false},
+		{"skills/", ".omp/skills/SKILL.md", false, true},
+		{"skills/", ".omp/skills", true, true},
+		{"skills/", ".omp/skills", false, false},
+		{"skills/", "a/b/skills/c/d.md", false, true},
+		{"skills/", "my-skills/SKILL.md", false, false},
+		{"/skills/", "skills/SKILL.md", false, true},
+		{"/skills/", "skills", true, true},
+		{"/skills/", "skills", false, false},
+		{"/skills/", ".omp/skills/SKILL.md", false, false},
+		{"SKILL.md", "SKILL.md", false, true},
+		{"SKILL.md", ".omp/skills/SKILL.md", false, true},
+		{"SKILL.md", "docs/other.md", false, false},
+		{"/SKILL.md", "SKILL.md", false, true},
+		{"/SKILL.md", "sub/SKILL.md", false, false},
+		{"*.pem", "certs/server.pem", false, true},
+		{"*.pem", "certs/server.crt", false, false},
+		{"docs/**", "docs/a.md", false, true},
+		{"docs/**", "docs/a/b.md", false, true},
+		{"docs/**", "docs", false, false},
+	}
+	for _, tc := range cases {
+		m, err := CompilePathPattern(tc.pattern)
+		if err != nil {
+			t.Fatalf("CompilePathPattern(%q): %v", tc.pattern, err)
+		}
+		if got := m.Match(tc.path, tc.isDir); got != tc.want {
+			t.Errorf("Match(%q, %q, isDir=%v) = %v, want %v", tc.pattern, tc.path, tc.isDir, got, tc.want)
+		}
+	}
+
+	var zero PathMatcher
+	if zero.Match("a.txt", false) {
+		t.Error(`(PathMatcher{}).Match("a.txt", false) = true, want false`)
+	}
+	if zero.Match("a.txt", true) {
+		t.Error(`(PathMatcher{}).Match("a.txt", true) = true, want false`)
+	}
+}

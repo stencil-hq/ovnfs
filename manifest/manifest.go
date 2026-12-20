@@ -67,10 +67,11 @@ type Daemon struct {
 
 // Manifest is the resolved description of a checkout for one source root.
 type Manifest struct {
-	Rules rules.Set        // overrides, then project, then user, then builtins
-	Cache map[string]Cache // project entries override user entries by key
-	Env   Env              // project fields override user fields
-	Files []string         // manifest files read, highest precedence first (display form)
+	Rules   rules.Set        // overrides, then project, then user, then builtins
+	Protect []string         // pure path globs refused by apply/land unless --allow-protected
+	Cache   map[string]Cache // project entries override user entries by key
+	Env     Env              // project fields override user fields
+	Files   []string         // manifest files read, highest precedence first (display form)
 }
 
 // daemonKeys are the settings only the user-wide manifest may set, each with
@@ -98,10 +99,11 @@ func cacheRoot(k string) (string, bool) {
 
 // layer is one parsed manifest file.
 type layer struct {
-	rules  []rules.Rule
-	cache  map[string]Cache
-	env    Env
-	daemon Daemon
+	rules   []rules.Rule
+	protect []string
+	cache   map[string]Cache
+	env     Env
+	daemon  Daemon
 }
 
 // Load resolves: overrides (rule lines, Origin "flag") → <root>/.o2/ovnfs.yml →
@@ -136,6 +138,10 @@ func Load(root, userHome string, overrides []string) (Manifest, error) {
 	m.Rules.Rules = append(m.Rules.Rules, project.rules...)
 	m.Rules.Rules = append(m.Rules.Rules, user.rules...)
 	m.Rules.Rules = append(m.Rules.Rules, rules.Builtins()...)
+	if len(project.protect)+len(user.protect) > 0 {
+		m.Protect = append(m.Protect, project.protect...)
+		m.Protect = append(m.Protect, user.protect...)
+	}
 
 	if len(user.cache)+len(project.cache) > 0 {
 		m.Cache = make(map[string]Cache, len(user.cache)+len(project.cache))
@@ -207,9 +213,10 @@ func readLayer(name, display string, user bool) (layer, bool, error) {
 	return l, true, nil
 }
 
-// fileSchema is the YAML shape of a manifest file; Rules stays a node to keep its line number.
+// fileSchema is the YAML shape of a manifest file; Rules and Protect stay nodes to keep line numbers.
 type fileSchema struct {
 	Rules      yaml.Node        `yaml:"rules"`
+	Protect    yaml.Node        `yaml:"protect"`
 	Cache      map[string]Cache `yaml:"cache"`
 	Env        Env              `yaml:"env"`
 	State      string           `yaml:"state"`
@@ -246,7 +253,7 @@ func parseLayer(data []byte, display string, user bool) (layer, error) {
 	if root.Kind != yaml.MappingNode {
 		return layer{}, fmt.Errorf("%s:%d: expected a mapping with rules, cache and env", display, root.Line)
 	}
-	if err := checkKeys(root, display, "", "rules", "cache", "env", "state", "mount", "proto", "memory", "fsync", "blob_cache", "atime", "allow_other", "git_remotes", "git_hooks", "nfs_io_size", "nfs_nointr", "nfs_xattrs", "local", "stale_purge"); err != nil {
+	if err := checkKeys(root, display, "", "rules", "protect", "cache", "env", "state", "mount", "proto", "memory", "fsync", "blob_cache", "atime", "allow_other", "git_remotes", "git_hooks", "nfs_io_size", "nfs_nointr", "nfs_xattrs", "local", "stale_purge"); err != nil {
 		return layer{}, err
 	}
 	for i := 0; i+1 < len(root.Content); i += 2 {
@@ -324,6 +331,26 @@ func parseLayer(data []byte, display string, user bool) (layer, error) {
 		}
 		l.rules = rs
 	}
+
+	switch n := &f.Protect; {
+	case n.Kind == 0 || (n.Kind == yaml.ScalarNode && n.Tag == "!!null"):
+	case n.Kind != yaml.SequenceNode:
+		return layer{}, fmt.Errorf("%s:%d: protect must be a list of path patterns", display, n.Line)
+	default:
+		for _, item := range n.Content {
+			if item.Kind != yaml.ScalarNode {
+				return layer{}, fmt.Errorf("%s:%d: protect pattern must be a string", display, item.Line)
+			}
+			pat := ""
+			if item.Tag != "!!null" {
+				pat = strings.TrimSpace(item.Value)
+			}
+			if err := rules.ValidatePathPattern(pat); err != nil {
+				return layer{}, fmt.Errorf("%s:%d: invalid protect pattern %q: %w", display, item.Line, pat, err)
+			}
+			l.protect = append(l.protect, pat)
+		}
+	}
 	return l, nil
 }
 
@@ -366,10 +393,11 @@ func yamlError(display string, err error) error {
 // Lock is the resolved manifest frozen when a checkout is created; it is stored
 // with the checkout and every snapshot.
 type Lock struct {
-	Rules []LockRule       `json:"rules"`
-	Cache map[string]Cache `json:"cache,omitempty"`
-	Env   Env              `json:"env"`
-	Files []string         `json:"files,omitempty"`
+	Rules   []LockRule       `json:"rules"`
+	Protect []string         `json:"protect,omitempty"`
+	Cache   map[string]Cache `json:"cache,omitempty"`
+	Env     Env              `json:"env"`
+	Files   []string         `json:"files,omitempty"`
 }
 
 // LockRule is a rule in serializable form.
@@ -382,9 +410,10 @@ type LockRule struct {
 // Lock freezes the manifest into a value independent of the files it came from.
 func (m Manifest) Lock() Lock {
 	l := Lock{
-		Rules: make([]LockRule, len(m.Rules.Rules)),
-		Env:   Env{Image: m.Env.Image, Setup: slices.Clone(m.Env.Setup)},
-		Files: slices.Clone(m.Files),
+		Rules:   make([]LockRule, len(m.Rules.Rules)),
+		Protect: slices.Clone(m.Protect),
+		Env:     Env{Image: m.Env.Image, Setup: slices.Clone(m.Env.Setup)},
+		Files:   slices.Clone(m.Files),
 	}
 	for i, r := range m.Rules.Rules {
 		l.Rules[i] = LockRule{Class: r.Class, Text: r.Text, Origin: r.Origin}

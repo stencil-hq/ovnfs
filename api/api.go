@@ -28,10 +28,13 @@ var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob"
 // "fork.session" (ForkArgs.Session), "rm.if_id" (RmArgs.IfID),
 // "rm.if_touched" (RmArgs.IfTouched), "drop.if_unused" (DropArgs.IfUnused,
 // with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls),
-// and "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch).
+// "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch),
+// "apply.allow_protected" (ApplyArgs.AllowProtected),
+// and "land.allow_protected" (LandArgs.AllowProtected).
 var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snapshots", "prune.sticky_snapshots", "stop.keep_mount",
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
-	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice}
+	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice,
+	"apply.allow_protected", "land.allow_protected"}
 
 // FeatureTouchSplice advertises binary post-merge splice batches to the local omp daemon.
 const FeatureTouchSplice = "touch.splice"
@@ -304,8 +307,11 @@ type ApplyArgs struct {
 	// Atomic writes nothing unless a first pass finds that every path merges
 	// without a conflict; otherwise the reply lists the conflicts with Refused
 	// set. It cannot be combined with Branch.
-	Atomic bool        `json:"atomic,omitempty"`
-	Touch  *TouchRoute `json:"touch,omitempty"`
+	Atomic bool `json:"atomic,omitempty"`
+	// AllowProtected permits applying changes to paths matched by the checkout's
+	// frozen manifest protect patterns.
+	AllowProtected bool        `json:"allow_protected,omitempty"`
+	Touch          *TouchRoute `json:"touch,omitempty"`
 }
 
 // Conflict is a path apply or pull could not settle: left untouched, or with
@@ -358,8 +364,11 @@ type LandArgs struct {
 	// SkipDirty lands the commits although the checkout holds uncommitted
 	// source changes, leaving them there. Changes on the commits' own paths,
 	// which land would merge along, and a replay's are still refused.
-	SkipDirty bool        `json:"skip_dirty,omitempty"`
-	Touch     *TouchRoute `json:"touch,omitempty"`
+	SkipDirty bool `json:"skip_dirty,omitempty"`
+	// AllowProtected permits landing changes to paths matched by the checkout's
+	// frozen manifest protect patterns.
+	AllowProtected bool        `json:"allow_protected,omitempty"`
+	Touch          *TouchRoute `json:"touch,omitempty"`
 }
 
 // LandReply reports the files land merged as ApplyReply does, with Branch

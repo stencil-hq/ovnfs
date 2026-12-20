@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
+	"github.com/stencil-hq/ovnfs/api"
 	"github.com/stencil-hq/ovnfs/manifest"
 )
 
@@ -37,5 +39,43 @@ func TestConfigWriteScope(t *testing.T) {
 	var code exitCode
 	if err := run([]string{"config", "get", "env.image"}); !errors.As(err, &code) || code != 1 {
 		t.Fatalf("get of an unset key = %v, want exit status 1", err)
+	}
+}
+
+func TestConfigProtectCLI(t *testing.T) {
+	if !slices.Contains(api.Features, "apply.allow_protected") || !slices.Contains(api.Features, "land.allow_protected") {
+		t.Fatalf("api.Features = %v, missing allow_protected features", api.Features)
+	}
+	home, dir := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(dir)
+
+	for _, args := range [][]string{
+		{"config", "set", "protect", "docs/not-to-do.md"},
+		{"config", "set", "--append", "protect", ".omp/skills/"},
+		{"config", "set", "--global", "protect", "**/skills/"},
+		{"config", "get", "protect"},
+	} {
+		if err := run(args); err != nil {
+			t.Fatalf("%q: %v", args, err)
+		}
+	}
+	m, err := manifest.Load(dir, home, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.Protect, []string{"docs/not-to-do.md", ".omp/skills/", "**/skills/"}) {
+		t.Fatalf("Protect = %q", m.Protect)
+	}
+	if err := run([]string{"config", "unset", "protect"}); err != nil {
+		t.Fatalf("unset protect: %v", err)
+	}
+	m, err = manifest.Load(dir, home, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.Protect, []string{"**/skills/"}) {
+		t.Fatalf("Protect after local unset = %q", m.Protect)
 	}
 }

@@ -68,3 +68,94 @@ func TestFetchBranchIntoPartialClone(t *testing.T) {
 	testGit(t, top, "fsck", "--connectivity-only")
 	testGit(t, top, "gc", "-q")
 }
+
+func TestBranchCommit(t *testing.T) {
+	upstream := testRepo(t)
+	testWrite(t, filepath.Join(upstream.Top, "base.txt"), "v1\n")
+	testGit(t, upstream.Top, "add", "--all")
+	testGit(t, upstream.Top, "commit", "-qm", "base")
+	mainCommit := testGit(t, upstream.Top, "rev-parse", "HEAD")
+
+	testGit(t, upstream.Top, "checkout", "-qb", "other")
+	testWrite(t, filepath.Join(upstream.Top, "unfetched.txt"), "remote only\n")
+	testGit(t, upstream.Top, "add", "--all")
+	testGit(t, upstream.Top, "commit", "-qm", "other")
+	otherCommit := testGit(t, upstream.Top, "rev-parse", "HEAD")
+	testGit(t, upstream.Top, "checkout", "-q", "main")
+	testGit(t, upstream.Top, "config", "uploadpack.allowFilter", "true")
+
+	top := filepath.Join(t.TempDir(), "partial")
+	testGit(t, upstream.Top, "clone", "-q", "--filter=blob:none", "file://"+upstream.Top, top)
+	testGit(t, top, "branch", "other", "origin/other")
+
+	r, err := Open(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.BranchCommit("main"); err != nil || got != mainCommit {
+		t.Fatalf("BranchCommit(main) = %q, %v; want %q", got, err, mainCommit)
+	}
+	// other's blobs are missing in the partial clone, yet BranchCommit resolves the ref directly.
+	if got, err := r.BranchCommit("other"); err != nil || got != otherCommit {
+		t.Fatalf("BranchCommit(other) = %q, %v; want %q", got, err, otherCommit)
+	}
+	if got, err := r.BranchCommit("missing"); err != nil || got != "" {
+		t.Fatalf("BranchCommit(missing) = %q, %v; want empty, nil", got, err)
+	}
+	if _, err := r.BranchCommit("bad..name"); err == nil {
+		t.Fatal("BranchCommit(bad..name) = nil error, want error")
+	}
+	testWrite(t, filepath.Join(r.CommonDir, "refs", "heads", "corrupt"), "not-an-oid\n")
+	if _, err := r.BranchCommit("corrupt"); err == nil {
+		t.Fatal("BranchCommit(corrupt) = nil error, want error")
+	}
+}
+
+func TestDiffTreePathsGitlinkAndSHA256PartialClone(t *testing.T) {
+	ctx := context.Background()
+
+	// SHA-256 partial clone with a gitlink (160000) and unfetched blobs.
+	upstream := filepath.Join(t.TempDir(), "upstream-sha256")
+	testGit(t, t.TempDir(), "init", "--object-format=sha256", "-q", "-b", "main", upstream)
+	testGit(t, upstream, "config", "user.email", "test@example.com")
+	testGit(t, upstream, "config", "user.name", "test")
+	testWrite(t, filepath.Join(upstream, "base.txt"), "v1\n")
+	testGit(t, upstream, "add", "--all")
+	sub1 := strings.Repeat("1", 64)
+	sub2 := strings.Repeat("2", 64)
+	testGit(t, upstream, "update-index", "--add", "--cacheinfo", "160000,"+sub1+",vendor/sub")
+	testGit(t, upstream, "commit", "-qm", "base")
+	baseCommit := testGit(t, upstream, "rev-parse", "HEAD")
+
+	testGit(t, upstream, "checkout", "-qb", "other")
+	testWrite(t, filepath.Join(upstream, "unfetched.txt"), "remote blob not in partial clone\n")
+	testGit(t, upstream, "add", "unfetched.txt")
+	testGit(t, upstream, "update-index", "--cacheinfo", "160000,"+sub2+",vendor/sub")
+	testGit(t, upstream, "commit", "-qm", "update gitlink and add unfetched blob")
+	otherCommit := testGit(t, upstream, "rev-parse", "HEAD")
+	testGit(t, upstream, "checkout", "-q", "main")
+	testGit(t, upstream, "config", "uploadpack.allowFilter", "true")
+
+	top := filepath.Join(t.TempDir(), "partial-sha256")
+	testGit(t, upstream, "clone", "-q", "--filter=blob:none", "file://"+upstream, top)
+	testGit(t, top, "branch", "other", "origin/other")
+
+	r, err := Open(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.DiffTreePaths(ctx, baseCommit, otherCommit)
+	if err != nil {
+		t.Fatalf("DiffTreePaths(base, other) on SHA-256 partial clone: %v", err)
+	}
+	if strings.Join(got, ",") != "unfetched.txt,vendor/sub" {
+		t.Fatalf("DiffTreePaths(base, other) = %v, want [unfetched.txt vendor/sub]", got)
+	}
+	all, err := r.DiffTreePaths(ctx, "", baseCommit)
+	if err != nil {
+		t.Fatalf("DiffTreePaths(\"\", base) on SHA-256 partial clone: %v", err)
+	}
+	if strings.Join(all, ",") != "base.txt,vendor/sub" {
+		t.Fatalf("DiffTreePaths(\"\", base) = %v, want [base.txt vendor/sub]", all)
+	}
+}

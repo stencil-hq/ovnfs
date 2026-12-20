@@ -427,6 +427,23 @@ func (r *Repo) CurrentBranch() (string, error) {
 	return strings.TrimPrefix(head, "refs/heads/"), nil
 }
 
+// BranchCommit returns the commit OID that refs/heads/<branch> resolves to, or
+// "" when the branch does not exist. Unlike ResolveRevision, it resolves the
+// ref directly without walking trees or reading blob headers.
+func (r *Repo) BranchCommit(branch string) (string, error) {
+	if err := refs.CheckBranchName(branch); err != nil {
+		return "", err
+	}
+	tip, err := r.repo.Refs().Resolve("refs/heads/" + branch)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return tip.ID.String(), nil
+}
+
 // FetchCommits copies the commits at the HEAD of gitdir, a checkout's private
 // git directory, into r's object database and moves no ref: the part of
 // FetchBranch that can fail for reasons outside r, done ahead of changes that
