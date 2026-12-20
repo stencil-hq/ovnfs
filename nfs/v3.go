@@ -129,17 +129,9 @@ func (s *Server) nfs3(c *call, res *encoder) acceptStat {
 		st, sidecar = s.sidecarCall(c.proc, c.args, res)
 	}
 	if !sidecar {
-		if s.NoSync && c.proc != v3Write {
-			// Single-object calls exclude just their file; a directory handle
-			// alone cannot identify the children a namespace call will touch.
-			var id uint64
-			switch c.proc {
-			case v3GetAttr, v3SetAttr, v3Read, v3Readlink, v3Access, v3Commit, v3PathConf, v3FSStat, v3FSInfo:
-				d := c.args
-				id, _, _ = d.fh(maxFH3)
-			}
-			_ = s.v3.writes.exclude(context.Background(), id)
-			defer s.v3.writes.allow(id)
+		if s.NoSync && c.proc != v3Write && c.proc != v3Lookup {
+			hold := s.v3.writes.excludeV3(context.Background(), c.proc, c.args)
+			defer s.v3.writes.releaseHold(hold)
 		}
 		st = p.run(s, &c.args, res)
 	}

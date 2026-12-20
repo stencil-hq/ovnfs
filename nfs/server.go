@@ -202,14 +202,7 @@ func (s *Server) RetireRange(first, last uint64) {
 	s.RecallRange(first, last)
 	s.v3.kept.DropFunc(func(k keptKey) bool { return first <= k.id && k.id <= last })
 	if s.NoSync {
-		q := &s.v3.writes
-		q.mu.Lock()
-		for id := range q.faults {
-			if first <= id && id <= last {
-				delete(q.faults, id)
-			}
-		}
-		q.mu.Unlock()
+		s.v3.writes.retireFaults(first, last)
 	}
 	s.v3.maxSizes.retireRange(first, last)
 	s.forEachConn(func(c *conn) { c.v3sizes.retireRange(first, last) })
