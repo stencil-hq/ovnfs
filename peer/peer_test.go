@@ -565,13 +565,13 @@ func TestOldPeersAreRejectedBeforePull(t *testing.T) {
 			_, _, err := Accept(dst, st)
 			accepted <- err
 		}()
-		if _, err := src.Write(frame(frameOffer, binary.BigEndian.AppendUint32([]byte("OVNL"), Version-1))); err != nil {
+		if _, err := src.Write(frame(frameOffer, binary.BigEndian.AppendUint32([]byte("OVNL"), legacyVersion-1))); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := newFrameReader(src).next(frameAnswer); err != nil {
 			t.Fatal(err)
 		}
-		if err := wait(t, accepted, "old source refusal"); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("version %d", Version-1)) {
+		if err := wait(t, accepted, "old source refusal"); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("version %d", legacyVersion-1)) {
 			t.Fatalf("old source = %v", err)
 		}
 	})
@@ -585,13 +585,189 @@ func TestOldPeersAreRejectedBeforePull(t *testing.T) {
 		if _, _, err := newFrameReader(dst).next(frameOffer); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := dst.Write(frame(frameAnswer, binary.BigEndian.AppendUint32([]byte("OVNL"), Version-1), []byte(`{"accepted":{}}`))); err != nil {
+		if _, err := dst.Write(frame(frameAnswer, binary.BigEndian.AppendUint32([]byte("OVNL"), legacyVersion-1), []byte(`{"accepted":{}}`))); err != nil {
 			t.Fatal(err)
 		}
-		if err := wait(t, served, "old remote refusal"); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("version %d", Version-1)) {
+		if err := wait(t, served, "old remote refusal"); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("version %d", legacyVersion-1)) {
 			t.Fatalf("old remote = %v", err)
 		}
 	})
+}
+
+func TestMixedOfferRejectsLegacyAnswer(t *testing.T) {
+	src, dst := net.Pipe()
+	defer dst.Close()
+	o := offerOf(1)
+	o.Formats = map[string]store.Format{"nested": store.SHA256}
+	served := make(chan error, 1)
+	go func() {
+		served <- Serve(context.Background(), src, o, newBlobs(), nil)
+	}()
+	if _, _, err := newFrameReader(dst).next(frameOffer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.Write(frame(frameAnswer, hello(5), []byte(`{"accepted":{}}`))); err != nil {
+		t.Fatal(err)
+	}
+	if err := wait(t, served, "legacy answer"); err == nil || !strings.Contains(err.Error(), "version 6") {
+		t.Fatalf("mixed offer with v5 answer: %v", err)
+	}
+}
+
+// TestInvalidLegacyOfferGetsLegacyRefusal: a version 5 source offering
+// content only version 6 carries is refused under the version 5 header, the
+// only one such a source reads.
+func TestInvalidLegacyOfferGetsLegacyRefusal(t *testing.T) {
+	src, dst := net.Pipe()
+	defer src.Close()
+	accepted := make(chan error, 1)
+	go func() {
+		st, _ := store.Open(t.TempDir(), 64<<20)
+		_, _, err := Accept(dst, st)
+		accepted <- err
+	}()
+	o := offerOf(1)
+	o.Formats = map[string]store.Format{"nested": store.SHA256}
+	payload, err := encodeOffer(o, legacyVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Write(frame(frameOffer, payload)); err != nil {
+		t.Fatal(err)
+	}
+	_, p, err := newFrameReader(src).next(frameAnswer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, body, err := checkHello(p, "remote")
+	if err != nil || version != legacyVersion {
+		t.Fatalf("refusal of a version %d offer came as version %d: %v", legacyVersion, version, err)
+	}
+	var ans answer
+	if err := json.Unmarshal(body, &ans); err != nil || ans.Accepted != nil || !strings.Contains(ans.Error, fmt.Sprintf("version %d", Version)) {
+		t.Fatalf("refusal %s = %+v, %v; want an error naming version %d", body, ans, err, Version)
+	}
+	if err := wait(t, accepted, "Accept"); err == nil {
+		t.Fatal("accepted a version 5 offer of SHA-256 content")
+	}
+}
+
+// TestLegacyLinkRefusesWideWants: a version 5 link refuses SHA-256 ids before
+// framing them and keeps serving SHA-1 content.
+func TestLegacyLinkRefusesWideWants(t *testing.T) {
+	blobs := newBlobs()
+	l := pipeLink(t, blobs)
+	narrow := blobs.add([]byte("narrow"))
+	wide := store.SHA256.HashBytes("blob", []byte("wide"))
+	blobs.mu.Lock()
+	blobs.data[wide] = []byte("wide")
+	blobs.mu.Unlock()
+	ctx := t.Context()
+	if err := l.s.Fetch(ctx, []Want{{ID: wide, Path: "wide"}}); err == nil || !strings.Contains(err.Error(), "SHA-1") {
+		t.Fatalf("fetch of SHA-256 id over a version 5 link = %v, want an error naming SHA-1", err)
+	}
+	if _, err := l.s.Search(ctx, needle, []Want{{ID: wide, Path: "wide"}}); err == nil || !strings.Contains(err.Error(), "SHA-1") {
+		t.Fatalf("search of SHA-256 id over a version 5 link = %v, want an error naming SHA-1", err)
+	}
+	if err := l.s.Fetch(ctx, []Want{{ID: narrow, Path: "narrow"}}); err != nil {
+		t.Fatalf("SHA-1 fetch after the refusals: %v", err)
+	}
+	checkBlob(t, l.st, narrow, []byte("narrow"))
+}
+
+// TestWidePullCarriesSHA256Blob: a version 6 link carries a pull snapshot
+// whose blobs and base tree use SHA-256 ids.
+func TestWidePullCarriesSHA256Blob(t *testing.T) {
+	blobs := newBlobs()
+	src, dst := net.Pipe()
+	st, err := store.Open(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o := offerOf(1)
+	o.Tree = store.SHA256.EmptyTree()
+	data := []byte("wide blob")
+	wide := store.SHA256.HashBytes("blob", data)
+	want := Pulled{
+		Snapshot: api.Snapshot{ID: "wide-snap", Checkout: "remote", Tree: string(o.Tree)},
+		Base:     map[string]store.File{"wide.txt": {Mode: store.ModeFile, ID: wide}},
+		Files:    map[string]store.File{"wide.txt": {Mode: store.ModeFile, ID: wide}},
+		Data:     map[store.OID][]byte{wide: data},
+	}
+	ready := make(chan *Remote, 1)
+	served := make(chan error, 1)
+	go func() {
+		served <- ServeRemote(ctx, src, o, blobs, func(_ Accepted, p *Remote) { ready <- p })
+	}()
+	s, _, err := Accept(dst, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPullHandler(func(context.Context, store.OID) (Pulled, error) { return want, nil })
+	if err := s.Reply(Accepted{Checkout: "host", Path: "/checkouts/host", Host: "host"}); err != nil {
+		t.Fatal(err)
+	}
+	remote := wait(t, ready, "remote handle")
+	t.Cleanup(func() {
+		s.Close()
+		cancel()
+		<-served
+	})
+	got, err := remote.Pull(context.Background(), o.Tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("wide pull = %+v, want %+v", got, want)
+	}
+}
+
+// TestLegacyPullRefusesWideBase: a version 5 link refuses a SHA-256 base tree
+// without disturbing its stream.
+func TestLegacyPullRefusesWideBase(t *testing.T) {
+	blobs := newBlobs()
+	narrow := blobs.add([]byte("narrow"))
+	src, dst := net.Pipe()
+	l := startPull(t, src, dst, blobs, func(context.Context, store.OID) (Pulled, error) {
+		return Pulled{}, nil
+	})
+	if _, err := l.remote.Pull(context.Background(), store.SHA256.EmptyTree()); err == nil || !strings.Contains(err.Error(), "version 5") {
+		t.Fatalf("wide pull over a version 5 link = %v, want a version 5 error", err)
+	}
+	if err := l.s.Fetch(context.Background(), []Want{{ID: narrow, Path: "narrow"}}); err != nil {
+		t.Fatalf("SHA-1 fetch after the refusal: %v", err)
+	}
+	checkBlob(t, l.st, narrow, []byte("narrow"))
+}
+
+func TestNativeOfferVersionsAndRequests(t *testing.T) {
+	o := offerOf(1)
+	for _, version := range []uint32{5, 6} {
+		if version == 6 {
+			o.Formats = map[string]store.Format{"nested": store.SHA256}
+			o.Files = append(o.Files, Entry{Path: "nested/file", Mode: store.ModeFile, ID: store.SHA256.HashBytes("blob", nil)})
+		}
+		payload, err := encodeOffer(o, o.version())
+		if err != nil || binary.BigEndian.Uint32(payload[4:]) != version {
+			t.Fatalf("expected protocol %d: %v", version, err)
+		}
+		var requests []request
+		for i, entry := range o.Files {
+			requests = append(requests, request{tag: uint32(i), id: entry.ID, path: entry.Path})
+		}
+		frames := encodeRequests(requests, version == 6)
+		got, err := decodeRequests(frames[0][headerSize:], version == 6)
+		if err != nil || len(got) != len(requests) {
+			t.Fatalf("protocol %d: requests %v: %v", version, got, err)
+		}
+		for i := range got {
+			if got[i] != requests[i] {
+				t.Fatalf("protocol %d: got %v, want %v", version, got[i], requests[i])
+			}
+		}
+	}
 }
 
 func TestOfferRoundTrip(t *testing.T) {
@@ -680,7 +856,7 @@ func TestVersionMismatchNamesBothVersions(t *testing.T) {
 			t.Fatal(err)
 		}
 		var ans answer
-		body, err := checkHello(p, "remote")
+		_, body, err := checkHello(p, "remote")
 		if err != nil {
 			t.Fatal(err)
 		}

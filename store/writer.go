@@ -27,10 +27,13 @@ func (s *Store) NewBlobWriter(size int64) (*BlobWriter, error) {
 	if size < 0 {
 		return nil, errors.New("negative blob size")
 	}
-	w := &BlobWriter{s: s, h: newHash("blob", size), size: size}
+	w := &BlobWriter{s: s, h: s.newHash("blob", size), size: size}
 	if size <= cloneFile {
 		w.body = make([]byte, 0, size)
 		return w, nil
+	}
+	if err := s.create(); err != nil {
+		return nil, err
 	}
 	w.stage = s.stageName()
 	f, err := os.OpenFile(w.stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL, objectPerm)

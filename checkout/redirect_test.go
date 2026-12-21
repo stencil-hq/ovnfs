@@ -68,11 +68,11 @@ func (hb *hashBench) foldRedirects(name string, skip []string, specs ...map[stri
 			got[p] = emptyDir
 			continue
 		}
-		data, err := (&Registry{}).content(&checkoutRecord{base: hb.b}, f, tr.supplier(p))
+		data, err := tr.supplier(p).read(hb.b, f)
 		if err != nil {
 			t.Fatalf("%s: content of %s from %+v: %v", name, p, tr.supplier(p), err)
 		}
-		if store.HashBytes("blob", data) != f.ID {
+		if store.SHA256.HashBytes("blob", data) != f.ID {
 			t.Fatalf("%s: content of %s from %+v is %q, not its blob %s", name, p, tr.supplier(p), data, f.ID)
 		}
 		got[p] = string(data)

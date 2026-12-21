@@ -9,7 +9,6 @@ import (
 	"io"
 
 	"github.com/stencil-hq/ovnfs/internal/search/grep"
-	"github.com/stencil-hq/ovnfs/store"
 )
 
 // searchCall collects one search request's results; touched under Session.mu.
@@ -33,16 +32,11 @@ func (c *searchCall) settle(err error) {
 // Search scans the wanted blobs with q on the source machine, which holds
 // their bytes, and returns one outcome per want, in order. Only results cross
 // the link: nothing enters the store. A blob the source cannot produce comes
-// back unsearched. Fails when the link ends, ctx is done (the source is told
-// to stop), or the source cannot run q.
+// back unsearched. Fails when a want's id is one Carries refuses, the link
+// ends, ctx is done (the source is told to stop), or the source cannot run q.
 func (s *Session) Search(ctx context.Context, q grep.Query, wants []Want) ([]grep.Outcome, error) {
-	for _, w := range wants {
-		if !w.ID.Valid() {
-			return nil, fmt.Errorf("search %s: malformed id %q", w.Path, w.ID)
-		}
-		if len(w.Path) > maxPathHint {
-			return nil, fmt.Errorf("search %s: path longer than %d bytes", w.ID, maxPathHint)
-		}
+	if err := s.checkWants("search", wants); err != nil {
+		return nil, err
 	}
 	query, err := json.Marshal(q)
 	if err != nil {
@@ -64,7 +58,7 @@ func (s *Session) Search(ctx context.Context, q grep.Query, wants []Want) ([]gre
 		s.mu.Unlock()
 		return nil, errors.New("search: link not accepted yet")
 	}
-	frames, tags := encodeSearch(&s.nextSearch, query, wants)
+	frames, tags := encodeSearch(&s.nextSearch, query, wants, s.version == Version)
 	calls := make([]*searchCall, len(frames))
 	for i, tag := range tags {
 		calls[i] = &searchCall{done: make(chan struct{}), n: tagWants(tags, i, len(wants))}
@@ -164,7 +158,7 @@ func tagWants(tags []searchTag, i, total int) int {
 
 // encodeSearch packs a search into as many request frames as its size needs,
 // taking their tags from *next.
-func encodeSearch(next *uint32, query []byte, wants []Want) ([][]byte, []searchTag) {
+func encodeSearch(next *uint32, query []byte, wants []Want, wide bool) ([][]byte, []searchTag) {
 	var frames [][]byte
 	var tags []searchTag
 	var b []byte
@@ -179,8 +173,7 @@ func encodeSearch(next *uint32, query []byte, wants []Want) ([][]byte, []searchT
 		if b == nil {
 			open(i)
 		}
-		raw, _ := hexID(w.ID)
-		b = append(b, raw[:]...)
+		b = appendID(b, w.ID, wide)
 		b = binary.AppendUvarint(b, uint64(len(w.Path)))
 		b = append(b, w.Path...)
 		if len(b) >= requestBatch+len(query) {
@@ -196,7 +189,7 @@ func encodeSearch(next *uint32, query []byte, wants []Want) ([][]byte, []searchT
 }
 
 // decodeSearch unpacks a search frame's payload.
-func decodeSearch(p []byte) (uint32, grep.Query, []request, error) {
+func decodeSearch(p []byte, wide bool) (uint32, grep.Query, []request, error) {
 	var q grep.Query
 	if len(p) < 4 {
 		return 0, q, nil, errors.New("truncated search")
@@ -213,11 +206,11 @@ func decodeSearch(p []byte) (uint32, grep.Query, []request, error) {
 	p = p[k+int(n):]
 	var reqs []request
 	for len(p) > 0 {
-		if len(p) < 20 {
-			return tag, q, nil, errors.New("truncated search id")
+		r := request{tag: tag}
+		r.id, p = readID(p, wide)
+		if r.id == "" {
+			return 0, q, nil, errors.New("invalid search id")
 		}
-		r := request{tag: tag, id: store.OID(fmt.Sprintf("%x", p[:20]))}
-		p = p[20:]
 		n, k := binary.Uvarint(p)
 		if k <= 0 || n > uint64(len(p)-k) {
 			return tag, q, nil, errors.New("truncated search path")
@@ -231,7 +224,7 @@ func decodeSearch(p []byte) (uint32, grep.Query, []request, error) {
 
 // startSearch runs one search request in the background, searchers at a time.
 func (sv *server) startSearch(p []byte) error {
-	tag, q, reqs, err := decodeSearch(p)
+	tag, q, reqs, err := decodeSearch(p, sv.wide)
 	if err != nil {
 		return fmt.Errorf("protocol error: %w", err)
 	}

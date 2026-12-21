@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"iter"
 	"math"
 	"os"
 	"path/filepath"
@@ -23,21 +24,24 @@ import (
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
 )
 
-// Pack frame layout, integers little-endian:
+// Pack frame layout, integers little-endian; raw ids are as wide as the
+// store's format, 20 bytes for SHA-1 and 32 for SHA-256:
 //
 //	0  CRC-32C (Castagnoli) of bytes 4 to the end of the frame
-//	4  object id, 20 raw bytes
+//	4  object id, its first 20 raw bytes
 //	24 flags (compression, typed delta, chunk, or manifest; see constants below)
-//	25 3 zero bytes
+//	25 format number, 0 in SHA-1 frames, then 2 zero bytes
 //	28 content length, uint32
 //	32 payload length, uint32
 //	36 freshness when appended, int64 Unix nanoseconds
-//	44 payload: the content, zstd-compressed when frameZstd is set; with
-//	   frameDelta, the raw id of the base object followed by the content
-//	   compressed with the base's content as zstd raw dictionary
-//	   (frameTree selects Git tree rather than blob hash verification).
-//	   frameChunk selects the private chunk hash domain; frameManifest stores
-//	   a uint64 total followed by (20-byte id, uint64 length) references.
+//	44 SHA-256 frames only: the object id's last 12 raw bytes
+//	44 (SHA-1) or 56 (SHA-256) payload: the content, zstd-compressed when
+//	   frameZstd is set; with frameDelta, the raw id of the base object
+//	   followed by the content compressed with the base's content as zstd
+//	   raw dictionary (frameTree selects Git tree rather than blob hash
+//	   verification). frameChunk selects the private chunk hash domain;
+//	   frameManifest stores a uint64 total followed by (raw id, uint64
+//	   length) references.
 //	   frameInternal selects private manifest nodes rather than blob roots.
 //	   A manifest's header content length is zero; its uint64 total supports
 //	   files larger than the pack header's uint32 length.
@@ -98,13 +102,32 @@ var decoder = sync.OnceValue(func() *zstd.Decoder {
 	return d
 })
 
-// rawID is an object id as 20 raw bytes, the pack index key.
-type rawID [20]byte
+// rawID is a binary object id for lookups and walks, wide enough for either
+// format. Its final byte tags the format, so ids of different formats never
+// compare equal, even when a SHA-256 name ends in twelve zero bytes. Tables
+// that outlive a call keep ids at their store's width instead (see idMap).
+type rawID [33]byte
+
+func (r rawID) format() Format { return Format(r[32]) }
+
+func binaryID(data []byte) rawID {
+	var r rawID
+	copy(r[:], data)
+	if len(data) == 32 {
+		r[32] = byte(SHA256)
+	}
+	return r
+}
+
+// SHA-256 frames extend the legacy header with the remaining twelve bytes
+// of the object name. Byte 25 was reserved and zero in SHA-1 frames.
+func (f Format) header() int { return frameHeader + f.Size() - 20 }
 
 // rawOf decodes a valid id.
 func rawOf(id OID) rawID {
 	var r rawID
-	for i := range r {
+	r[32] = byte(id.Format())
+	for i := range len(id) / 2 {
 		r[i] = unhex(id[2*i])<<4 | unhex(id[2*i+1])
 	}
 	return r
@@ -119,7 +142,122 @@ func unhex(c byte) byte {
 }
 
 // oid encodes r as an object id.
-func (r rawID) oid() OID { return OID(hex.EncodeToString(r[:])) }
+func (r rawID) oid() OID { return OID(hex.EncodeToString(r[:r.format().Size()])) }
+
+// idKey is an object id as a resident table keeps it: exactly as wide as
+// its store's format, which the width alone implies.
+type idKey interface{ [20]byte | [32]byte }
+
+// widen returns k as the rawID of the format its width implies.
+func widen[K idKey](k K) rawID {
+	var id rawID
+	for i := range len(k) {
+		id[i] = k[i]
+	}
+	if len(k) == SHA256.Size() {
+		id[32] = byte(SHA256)
+	}
+	return id
+}
+
+// idMap maps the ids of one store's objects to values, keeping each id at
+// the store's width rather than as a rawID: a SHA-1 store's ids take 20
+// bytes. Ids passed in and yielded are rawIDs of the store's format.
+type idMap[V any] interface {
+	get(id rawID) (V, bool)
+	set(id rawID, v V)
+	len() int
+	all() iter.Seq2[rawID, V]
+}
+
+// newIDMap returns an empty idMap for the ids of format f.
+func newIDMap[V any](f Format) idMap[V] {
+	if f == SHA256 {
+		return nativeMap[[32]byte, V]{}
+	}
+	return nativeMap[[20]byte, V]{}
+}
+
+// lookupID returns the value m holds for id; a nil m holds none.
+func lookupID[V any](m idMap[V], id rawID) (V, bool) {
+	if m == nil {
+		var zero V
+		return zero, false
+	}
+	return m.get(id)
+}
+
+// nativeMap is the idMap of ids as wide as K.
+type nativeMap[K idKey, V any] map[K]V
+
+func (m nativeMap[K, V]) get(id rawID) (V, bool) {
+	v, ok := m[K(id[:])]
+	return v, ok
+}
+
+func (m nativeMap[K, V]) set(id rawID, v V) { m[K(id[:])] = v }
+
+func (m nativeMap[K, V]) len() int { return len(m) }
+
+func (m nativeMap[K, V]) all() iter.Seq2[rawID, V] {
+	return func(yield func(rawID, V) bool) {
+		for k, v := range m {
+			if !yield(widen(k), v) {
+				return
+			}
+		}
+	}
+}
+
+// newActiveMap returns an empty table of the active pack's objects of format f.
+func newActiveMap(f Format) idMap[packed] {
+	if f == SHA256 {
+		return activeMap[[32]byte]{}
+	}
+	return activeMap[[20]byte]{}
+}
+
+// activeMap is the idMap of the active pack's objects, which keeps their
+// delta bases as wide as their ids too.
+type activeMap[K idKey] map[K]activeEntry[K]
+
+// activeEntry is a packed location as an activeMap keeps it.
+type activeEntry[K idKey] struct {
+	pack, off, stored, raw uint32
+	at                     int64
+	base                   K
+	flags                  uint8
+}
+
+// unpack returns the location a lookup reports.
+func (a activeEntry[K]) unpack() packed {
+	e := packed{pack: a.pack, off: a.off, stored: a.stored, raw: a.raw, flags: a.flags, at: a.at}
+	if a.flags&frameDelta != 0 {
+		e.base = widen(a.base)
+	}
+	return e
+}
+
+func (m activeMap[K]) get(id rawID) (packed, bool) {
+	a, ok := m[K(id[:])]
+	return a.unpack(), ok
+}
+
+func (m activeMap[K]) set(id rawID, e packed) {
+	m[K(id[:])] = activeEntry[K]{pack: e.pack, off: e.off, stored: e.stored, raw: e.raw, at: e.at, base: K(e.base[:]), flags: e.flags}
+}
+
+func (m activeMap[K]) len() int { return len(m) }
+
+func (m activeMap[K]) all() iter.Seq2[rawID, packed] {
+	return func(yield func(rawID, packed) bool) {
+		for k, a := range m {
+			if !yield(widen(k), a.unpack()) {
+				return
+			}
+		}
+	}
+}
 
 // packed locates one object in a pack.
 type packed struct {
@@ -138,14 +276,15 @@ type packed struct {
 // encodeFrame returns data as a complete frame for id, fresh at at; the
 // payload is zstd-compressed when that makes it smaller.
 func encodeFrame(id rawID, data []byte, at int64, flags uint8) []byte {
-	buf := make([]byte, frameHeader, frameHeader+len(data))
+	header := id.format().header()
+	buf := make([]byte, header, header+len(data))
 	encodeSlots <- struct{}{}
 	enc := encoders.Get().(*zstd.Encoder)
 	buf = enc.EncodeAll(data, buf)
 	encoders.Put(enc)
 	<-encodeSlots
-	if len(buf)-frameHeader >= len(data) {
-		buf = append(buf[:frameHeader], data...)
+	if len(buf)-header >= len(data) {
+		buf = append(buf[:header], data...)
 	} else {
 		flags |= frameZstd
 	}
@@ -155,10 +294,13 @@ func encodeFrame(id rawID, data []byte, at int64, flags uint8) []byte {
 
 // sealFrame fills in the header of frame, whose payload follows it, and its checksum.
 func sealFrame(frame []byte, id rawID, flags uint8, raw int, at int64) {
-	copy(frame[4:24], id[:])
+	copy(frame[4:24], id[:20])
 	frame[24] = flags
+	frame[25] = byte(id.format())
+	header := id.format().header()
+	copy(frame[frameHeader:header], id[20:32])
 	binary.LittleEndian.PutUint32(frame[28:], uint32(raw))
-	binary.LittleEndian.PutUint32(frame[32:], uint32(len(frame)-frameHeader))
+	binary.LittleEndian.PutUint32(frame[32:], uint32(len(frame)-header))
 	binary.LittleEndian.PutUint64(frame[36:], uint64(at))
 	binary.LittleEndian.PutUint32(frame, crc32.Checksum(frame[4:], castagnoli))
 }
@@ -168,22 +310,28 @@ func sealFrame(frame []byte, id rawID, flags uint8, raw int, at int64) {
 func parseHeader(h []byte) (rawID, packed, bool) {
 	var r rawID
 	copy(r[:], h[4:24])
+	f := Format(h[25])
+	if f > SHA256 || len(h) < f.header() {
+		return r, packed{}, false
+	}
+	r[32] = byte(f)
+	copy(r[20:32], h[frameHeader:f.header()])
 	e := packed{
 		flags:  h[24],
 		raw:    binary.LittleEndian.Uint32(h[28:]),
 		stored: binary.LittleEndian.Uint32(h[32:]),
 		at:     int64(binary.LittleEndian.Uint64(h[36:])),
 	}
-	ok := h[25] == 0 && h[26] == 0 && h[27] == 0 && e.stored <= cloneFile
+	ok := h[26] == 0 && h[27] == 0 && e.stored <= cloneFile
 	switch e.flags {
 	case 0, frameChunk:
 		ok = ok && e.stored == e.raw && e.raw <= cloneFile
 	case frameZstd, frameZstd | frameChunk:
 		ok = ok && e.raw <= cloneFile
 	case frameZstd | frameDelta, frameZstd | frameDelta | frameTree:
-		ok = ok && e.raw <= deltaMax && e.stored >= uint32(len(rawID{}))
+		ok = ok && e.raw <= deltaMax && e.stored >= uint32(f.Size())
 	case frameManifest, frameManifest | frameInternal:
-		ok = ok && e.raw == 0 && e.stored >= manifestHeader && e.stored <= manifestHeader+manifestFanout*manifestRecord
+		ok = ok && e.raw == 0 && e.stored >= manifestHeader && e.stored <= uint32(manifestHeader+manifestFanout*(f.Size()+8))
 	default:
 		ok = false
 	}
@@ -192,14 +340,13 @@ func parseHeader(h []byte) (rawID, packed, bool) {
 
 // deltaBase returns the base id of a delta frame's payload.
 func deltaBase(frame []byte) rawID {
-	var base rawID
-	copy(base[:], frame[frameHeader:])
-	return base
+	f := Format(frame[25])
+	return binaryID(frame[f.header() : f.header()+f.Size()])
 }
 
 // checkFrame verifies frame, read at e's location, is intact and holds id as e describes.
 func checkFrame(id rawID, e packed, frame []byte) error {
-	if len(frame) != frameHeader+int(e.stored) || binary.LittleEndian.Uint32(frame) != crc32.Checksum(frame[4:], castagnoli) {
+	if len(frame) != id.format().header()+int(e.stored) || binary.LittleEndian.Uint32(frame) != crc32.Checksum(frame[4:], castagnoli) {
 		return errCorrupt
 	}
 	r, h, ok := parseHeader(frame)
@@ -211,7 +358,7 @@ func checkFrame(id rawID, e packed, frame []byte) error {
 
 // decodeFrame returns the content of a checked frame other than a delta in a new slice.
 func decodeFrame(e packed, frame []byte) ([]byte, error) {
-	payload := frame[frameHeader:]
+	payload := frame[Format(frame[25]).header():]
 	if e.flags&frameZstd == 0 {
 		return payload, nil
 	}
@@ -244,14 +391,15 @@ func (pf *packFile) release() {
 // sealed packs' indexes in order, then the active pack; duplicate frames, left
 // by a crash during a rewrite, resolve the same way for reads and for Sweep.
 type packSet struct {
-	dir   string
-	limit int64 // packLimit; smaller in tests
+	dir    string
+	format Format // of its objects and index files
+	limit  int64  // packLimit; smaller in tests
 	// mu guards files, merged, sealed and entries; readers hold it only to look up.
 	mu      sync.RWMutex
 	files   map[uint32]*packFile
-	merged  *idxFile         // the index merged from earlier sealed packs; nil before the first merge
-	sealed  []*idxFile       // indexes of the packs sealed since, oldest first
-	entries map[rawID]packed // the objects of the active pack
+	merged  *idxFile      // the index merged from earlier sealed packs; nil before the first merge
+	sealed  []*idxFile    // indexes of the packs sealed since, oldest first
+	entries idMap[packed] // the objects of the active pack
 	// touchMu serializes freshness updates and guards pending and flushing;
 	// seal and merge hold it while they read freshness into a new index, so
 	// none is lost.
@@ -259,7 +407,7 @@ type packSet struct {
 	// pending holds the freshness of sealed objects stored again, until
 	// pendingLimit of them are written to their index files together;
 	// flushing holds the batch being written.
-	pending, flushing map[rawID]int64
+	pending, flushing idMap[int64]
 	// flushMu serializes writing batches of pending freshness; it is taken
 	// before touchMu, and merges and Sweep hold it so the index files they
 	// read are current.
@@ -290,16 +438,19 @@ func (p *packSet) midxPath(g uint64) string {
 	return filepath.Join(p.dir, strconv.FormatUint(g, 10)+".midx")
 }
 
-// openPacks loads the packs under dir (created if needed): sealed packs from
+// newPackSet returns the empty pack set of format f under dir, without
+// touching the filesystem.
+func newPackSet(dir string, f Format) *packSet {
+	return &packSet{dir: dir, format: f, limit: packLimit, files: map[uint32]*packFile{}, entries: newActiveMap(f)}
+}
+
+// openPacks loads the packs of format f under dir, which prepare made: sealed packs from
 // the newest intact merged index or their own index, migrating an index of an
 // earlier release, any other by scanning its frames, cutting it at the first
 // incomplete or corrupt one (a torn tail). The newest unsealed pack with room
 // becomes the active one; other unsealed packs are sealed.
-func openPacks(dir string) (*packSet, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	p := &packSet{dir: dir, limit: packLimit, files: map[uint32]*packFile{}, entries: map[rawID]packed{}}
+func openPacks(dir string, f Format) (*packSet, error) {
+	p := newPackSet(dir, f)
 	names, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -398,7 +549,7 @@ func openPacks(dir string) (*packSet, error) {
 			continue
 		}
 		p.active, p.end = pf, end
-		if i == len(unsealed)-1 && end < p.limit && len(p.entries) < activeLimit {
+		if i == len(unsealed)-1 && end < p.limit && p.entries.len() < activeLimit {
 			break
 		}
 		if err := p.seal(); err != nil {
@@ -437,7 +588,7 @@ func (p *packSet) loadIdx(n uint32, size int64) *idxFile {
 func (p *packSet) scan(pf *packFile) (int64, error) {
 	r := bufio.NewReaderSize(io.NewSectionReader(pf.f, 0, 1<<62), 1<<20)
 	var off int64
-	frame := make([]byte, frameHeader, frameHeader+cloneFile)
+	frame := make([]byte, frameHeader, SHA256.header()+cloneFile)
 	for {
 		if _, err := io.ReadFull(r, frame[:frameHeader]); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -445,12 +596,22 @@ func (p *packSet) scan(pf *packFile) (int64, error) {
 			}
 			return 0, err
 		}
+		header := Format(frame[25]).header()
+		frame = frame[:header]
+		if header > frameHeader {
+			if _, err := io.ReadFull(r, frame[frameHeader:]); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					return off, nil
+				}
+				return 0, err
+			}
+		}
 		id, e, ok := parseHeader(frame)
 		if !ok {
 			return off, nil
 		}
-		frame = frame[:frameHeader+int(e.stored)]
-		if _, err := io.ReadFull(r, frame[frameHeader:]); err != nil {
+		frame = frame[:header+int(e.stored)]
+		if _, err := io.ReadFull(r, frame[header:]); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return off, nil
 			}
@@ -460,14 +621,14 @@ func (p *packSet) scan(pf *packFile) (int64, error) {
 			return off, nil
 		}
 		e.pack, e.off = pf.n, uint32(off)
-		if _, dup := p.entries[id]; !dup {
+		if _, dup := p.entries.get(id); !dup {
 			if e.flags&frameManifest != 0 && checkManifest(id, frame) != nil {
 				return off, nil
 			}
 			if e.flags&frameDelta != 0 {
 				e.base = deltaBase(frame)
 			}
-			p.entries[id] = e
+			p.entries.set(id, e)
 		}
 		off += int64(len(frame))
 	}
@@ -476,8 +637,9 @@ func (p *packSet) scan(pf *packFile) (int64, error) {
 // checkManifest reports a manifest frame whose references do not parse or,
 // for a private page, whose content does not hash to id.
 func checkManifest(id rawID, frame []byte) error {
-	data := frame[frameHeader:]
-	if _, _, err := parseManifest(data); err != nil || frame[24]&frameInternal != 0 && rawOf(HashBytes("manifest", data)) != id {
+	f := id.format()
+	data := frame[f.header():]
+	if _, _, err := f.parseManifest(data); err != nil || frame[24]&frameInternal != 0 && rawOf(f.HashBytes("manifest", data)) != id {
 		return errCorrupt
 	}
 	return nil
@@ -506,7 +668,7 @@ func (p *packSet) seal() error {
 	}
 	p.mu.Lock()
 	p.sealed = append(p.sealed, x)
-	p.entries = map[rawID]packed{}
+	p.entries = newActiveMap(p.format)
 	p.mu.Unlock()
 	p.touchMu.Unlock()
 	p.active, p.end = nil, 0
@@ -578,7 +740,7 @@ func (p *packSet) merge(drop map[uint32]bool) error {
 // and starting a new one as needed; p.appendMu must be held.
 func (p *packSet) reserve(n int) error {
 	p.mu.RLock()
-	full := len(p.entries) >= activeLimit
+	full := p.entries.len() >= activeLimit
 	p.mu.RUnlock()
 	if p.active != nil && !full && (p.end == 0 || p.end+int64(n) <= p.limit) {
 		return nil
@@ -633,7 +795,7 @@ func (p *packSet) add(frame []byte) (bool, error) {
 		e.base = deltaBase(frame)
 	}
 	p.mu.Lock()
-	p.entries[id] = e
+	p.entries.set(id, e)
 	p.mu.Unlock()
 	return false, nil
 }
@@ -652,7 +814,7 @@ func (p *packSet) locate(id rawID) (x *idxFile, i int, e packed, ok bool) {
 			return x, i, x.entry(i), true
 		}
 	}
-	e, ok = p.entries[id]
+	e, ok = p.entries.get(id)
 	return nil, 0, e, ok
 }
 
@@ -704,7 +866,9 @@ func (p *packSet) touch(id rawID, at int64) bool {
 	p.mu.RLock()
 	x, i, e, ok := p.locate(id)
 	if x != nil {
-		e.at = max(x.at(i), p.pending[id], p.flushing[id])
+		pending, _ := lookupID(p.pending, id)
+		flushing, _ := lookupID(p.flushing, id)
+		e.at = max(x.at(i), pending, flushing)
 	}
 	p.mu.RUnlock()
 	switch {
@@ -716,15 +880,15 @@ func (p *packSet) touch(id rawID, at int64) bool {
 			x.setAt(i, at)
 		} else {
 			e.at = at
-			p.entries[id] = e
+			p.entries.set(id, e)
 		}
 		p.mu.Unlock()
 	default:
 		if p.pending == nil {
-			p.pending = map[rawID]int64{}
+			p.pending = newIDMap[int64](p.format)
 		}
-		p.pending[id] = at
-		if len(p.pending) >= pendingLimit && p.flushing == nil {
+		p.pending.set(id, at)
+		if p.pending.len() >= pendingLimit && p.flushing == nil {
 			p.flushing, p.pending = p.pending, nil
 			p.touchMu.Unlock()
 			p.flushBatch()
@@ -753,12 +917,16 @@ func (p *packSet) flush() {
 	p.pending = nil
 }
 
-// writePending writes the freshness in batch, which no one modifies, to the
-// index records lookups use; p.flushMu is held, so those stay in place.
-func (p *packSet) writePending(batch map[rawID]int64) {
-	updates := make([]freshUpdate, 0, len(batch))
+// writePending writes the freshness in batch, which no one modifies and may
+// be nil, to the index records lookups use; p.flushMu is held, so those stay
+// in place.
+func (p *packSet) writePending(batch idMap[int64]) {
+	if batch == nil {
+		return
+	}
+	updates := make([]freshUpdate, 0, batch.len())
 	p.mu.RLock()
-	for id, at := range batch {
+	for id, at := range batch.all() {
 		if x, i, _, ok := p.locate(id); x != nil && ok {
 			updates = append(updates, freshUpdate{x, i, at})
 		}
@@ -784,7 +952,7 @@ func (p *packSet) frame(id rawID) (packed, []byte, bool, error) {
 	if !ok {
 		return packed{}, nil, false, nil
 	}
-	frame := make([]byte, frameHeader+int(e.stored))
+	frame := make([]byte, id.format().header()+int(e.stored))
 	_, err := pf.f.ReadAt(frame, int64(e.off))
 	pf.release()
 	if err == nil {

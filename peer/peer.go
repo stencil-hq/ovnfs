@@ -13,15 +13,22 @@
 //
 //	source→remote 'O' offer:   "OVNL" version(u32) gzip(JSON Offer); first frame, ≤64 MiB
 //	remote→source 'A' answer:  "OVNL" version(u32) JSON {accepted|error}; first frame
-//	remote→source 'R' request: repeated tag(u32) id(20 raw bytes) len(uvarint) path
+//	remote→source 'R' request: repeated tag(u32) id len(uvarint) path
 //	source→remote 'B' begin:   tag(u32) size(u64) first chunk
 //	source→remote 'D' data:    tag(u32) chunk (≤256 KiB)
 //	source→remote 'X' error:   tag(u32) message; the blob is abandoned
 //	either        'Q' goodbye: empty; the sender closes cleanly after it
 //
+// An offer of SHA-1 content alone uses version 5, whose ids are 20 raw bytes.
+// Version 6 also carries 32-byte SHA-256 ids: each request and search id is
+// prefixed with its length (u8), and a pull's base tree id or blob header
+// takes its id length from the frame size. Neither side frames an id its
+// version cannot carry. The answer, a refusal included, uses the offer's
+// version whenever this side speaks it, so that the source can read it.
+//
 // Source-initiated pulls use 'P' (tag and base tree id) and 'K' (cancel tag).
 // The remote replies with tagged 'M' metadata chunks, 'N' metadata end,
-// 'J' blob headers (20-byte id and u64 size), 'L' blob chunks and 'E' completion,
+// 'J' blob headers (raw id and u64 size), 'L' blob chunks and 'E' completion,
 // or 'F' with an error message. Metadata is JSON Pulled without Data; blobs
 // travel as raw bytes, each chunk at most 256 KiB. Pulls and fetches interleave.
 //
@@ -39,7 +46,7 @@
 //
 // Remote searches scan blobs where their bytes are, moving only results:
 //
-//	remote→source 'S' search: tag(u32) len(uvarint) JSON grep.Query, then repeated id(20 raw bytes) len(uvarint) path
+//	remote→source 'S' search: tag(u32) len(uvarint) JSON grep.Query, then repeated id len(uvarint) path
 //	remote→source 'C' cancel: tag(u32); the source stops and sends nothing more for it
 //	source→remote 'H' hits:   tag(u32) chunk (≤256 KiB) of JSON []grep.Outcome, one per id in request order
 //	source→remote 'Z' done:   tag(u32) [error message]; without a message the hits are complete
@@ -69,8 +76,10 @@ import (
 	"github.com/stencil-hq/ovnfs/store"
 )
 
-// Version is the link protocol version; both sides refuse others.
-const Version = 5
+// Version adds a one-byte raw ID length to request and search entries.
+// SHA-1-only offers retain the original version 5 framing.
+const Version = 6
+const legacyVersion = 5
 
 // Entry is one leaf of an offered snapshot (blob, symlink, or empty dir as store.ModeDir/store.EmptyTree).
 type Entry struct {
@@ -95,6 +104,9 @@ type Offer struct {
 	// fetch them reads committed content from there and asks this link only
 	// for the rest; older remotes ignore them.
 	Origins []git.Origin `json:"origins,omitempty"`
+	// Formats maps each repository root of the offered snapshot to its store
+	// format; a SHA-256 root is what makes the offer need link protocol version 6.
+	Formats map[string]store.Format `json:"formats,omitempty"`
 }
 
 // Pulled contains a remote snapshot's source changes since the offered tree.
@@ -267,19 +279,41 @@ func (fr *frameReader) next(want byte) (byte, []byte, error) {
 }
 
 // hello is the version header that opens both handshake payloads.
-func hello() []byte {
-	return binary.BigEndian.AppendUint32(append([]byte(nil), magic...), Version)
+func hello(version uint32) []byte {
+	return binary.BigEndian.AppendUint32(append([]byte(nil), magic...), version)
 }
 
-// checkHello strips the version header from a handshake payload sent by who, failing on a foreign stream or another version.
-func checkHello(p []byte, who string) ([]byte, error) {
+// version is the link protocol version the offer needs: Version once its tree,
+// a repository or a file is SHA-256, else legacyVersion.
+func (o Offer) version() uint32 {
+	if o.Tree.Format() == store.SHA256 {
+		return Version
+	}
+	for _, format := range o.Formats {
+		if format == store.SHA256 {
+			return Version
+		}
+	}
+	for _, e := range o.Files {
+		if e.ID.Format() == store.SHA256 {
+			return Version
+		}
+	}
+	return legacyVersion
+}
+
+// checkHello strips the version header from a handshake payload sent by who,
+// returning its version and the rest. It fails, with version 0, on a foreign
+// stream or a version this side does not speak.
+func checkHello(p []byte, who string) (uint32, []byte, error) {
 	if len(p) < len(magic)+4 || !bytes.Equal(p[:len(magic)], magic) {
-		return nil, errors.New("not an ovnfs link stream: missing protocol header")
+		return 0, nil, errors.New("not an ovnfs link stream: missing protocol header")
 	}
-	if v := binary.BigEndian.Uint32(p[len(magic):]); v != Version {
-		return nil, fmt.Errorf("%s speaks link protocol version %d, this side speaks version %d", who, v, Version)
+	v := binary.BigEndian.Uint32(p[len(magic):])
+	if v != Version && v != legacyVersion {
+		return 0, nil, fmt.Errorf("%s speaks link protocol version %d, this side speaks version %d", who, v, Version)
 	}
-	return p[len(magic)+4:], nil
+	return v, p[len(magic)+4:], nil
 }
 
 // answer is the remote's first frame: exactly one of its fields is set.
@@ -288,10 +322,10 @@ type answer struct {
 	Error    string    `json:"error,omitempty"`
 }
 
-// encodeOffer compresses an offer into a handshake payload.
-func encodeOffer(o Offer) ([]byte, error) {
+// encodeOffer compresses an offer into a handshake payload of version.
+func encodeOffer(o Offer, version uint32) ([]byte, error) {
 	var buf bytes.Buffer
-	buf.Write(hello())
+	buf.Write(hello(version))
 	zw := gzip.NewWriter(&buf)
 	if err := json.NewEncoder(zw).Encode(o); err != nil {
 		return nil, fmt.Errorf("encode offer: %w", err)
@@ -346,11 +380,16 @@ func (o *Offer) check() error {
 				return fmt.Errorf("%s: negative size %d", e.Path, e.Size)
 			}
 		case store.ModeDir:
-			if e.ID != store.EmptyTree {
+			if !e.ID.IsEmptyTree() {
 				return fmt.Errorf("%s: directory leaf is not the empty tree", e.Path)
 			}
 		default:
 			return fmt.Errorf("%s: unknown mode %o", e.Path, e.Mode)
+		}
+	}
+	for root, format := range o.Formats {
+		if root == "" || format != store.SHA1 && format != store.SHA256 {
+			return fmt.Errorf("invalid repository format at %q", root)
 		}
 	}
 	for _, origin := range o.Origins {
@@ -377,13 +416,12 @@ type request struct {
 }
 
 // encodeRequests packs requests into as many request frames as their size needs.
-func encodeRequests(reqs []request) [][]byte {
+func encodeRequests(reqs []request, wide bool) [][]byte {
 	var frames [][]byte
 	b := make([]byte, headerSize, 4096)
 	for _, r := range reqs {
-		raw, _ := hexID(r.id)
 		b = binary.BigEndian.AppendUint32(b, r.tag)
-		b = append(b, raw[:]...)
+		b = appendID(b, r.id, wide)
 		b = binary.AppendUvarint(b, uint64(len(r.path)))
 		b = append(b, r.path...)
 		if len(b) >= requestBatch {
@@ -400,14 +438,17 @@ func encodeRequests(reqs []request) [][]byte {
 }
 
 // decodeRequests unpacks a request frame's payload.
-func decodeRequests(p []byte) ([]request, error) {
+func decodeRequests(p []byte, wide bool) ([]request, error) {
 	var reqs []request
 	for len(p) > 0 {
-		if len(p) < 24 {
+		if len(p) < 4 {
 			return nil, errors.New("truncated request")
 		}
-		r := request{tag: binary.BigEndian.Uint32(p), id: store.OID(fmt.Sprintf("%x", p[4:24]))}
-		p = p[24:]
+		r := request{tag: binary.BigEndian.Uint32(p)}
+		r.id, p = readID(p[4:], wide)
+		if r.id == "" {
+			return nil, errors.New("invalid request id")
+		}
 		n, k := binary.Uvarint(p)
 		if k <= 0 || n > uint64(len(p)-k) {
 			return nil, errors.New("truncated request path")
@@ -419,16 +460,36 @@ func decodeRequests(p []byte) ([]request, error) {
 	return reqs, nil
 }
 
-// hexID converts a valid id to its 20 raw bytes.
-func hexID(id store.OID) ([20]byte, bool) {
-	var raw [20]byte
+// carries reports whether framing of the given width holds id: narrow
+// (version 5) framing has room for 20-byte SHA-1 ids only.
+func carries(wide bool, id store.OID) bool { return wide || id.Format() == store.SHA1 }
+
+func appendID(dst []byte, id store.OID, wide bool) []byte {
+	if wide {
+		dst = append(dst, byte(len(id)/2))
+	}
+	for i := 0; i < len(id); i += 2 {
+		dst = append(dst, unhex(id[i])<<4|unhex(id[i+1]))
+	}
+	return dst
+}
+
+func readID(p []byte, wide bool) (store.OID, []byte) {
+	size := 20
+	if wide && len(p) > 0 {
+		size, p = int(p[0]), p[1:]
+	}
+	if size != 20 && size != 32 || len(p) < size {
+		return "", nil
+	}
+	return store.OID(fmt.Sprintf("%x", p[:size])), p[size:]
+}
+
+func hexID(id store.OID) ([]byte, bool) {
 	if !id.Valid() {
-		return raw, false
+		return nil, false
 	}
-	for i := range raw {
-		raw[i] = unhex(id[2*i])<<4 | unhex(id[2*i+1])
-	}
-	return raw, true
+	return appendID(make([]byte, 0, len(id)/2), id, false), true
 }
 
 // unhex is the value of one lowercase hex digit.

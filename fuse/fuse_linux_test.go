@@ -68,6 +68,10 @@ func newFixture(t *testing.T, files map[string]string) *fixture {
 		if f.export != nil {
 			f.export.Retire(name, slot)
 		}
+	}, Removed: func(name string) {
+		if f.srv != nil {
+			f.srv.Invalidate(name, []string{""}, nil)
+		}
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -473,6 +477,36 @@ func TestForcedUnmountEndsBusyMount(t *testing.T) {
 
 // fusectlMagic is the control filesystem's FUSE_CTL_SUPER_MAGIC.
 const fusectlMagic = 0x65735543
+
+// TestRemovedCheckoutNameReusedThroughMount checks removing a checkout and
+// immediately recreating its name repeatedly gives a valid working directory
+// through the mount.
+func TestRemovedCheckoutNameReusedThroughMount(t *testing.T) {
+	f := newFixture(t, map[string]string{"x.txt": "old\n"})
+	ctx := context.Background()
+	for _, content := range []string{"new\n", "latest\n"} {
+		if got, err := os.ReadFile(f.path("alpha/x.txt")); err == nil && string(got) == content {
+			t.Fatalf("alpha/x.txt already reads %q before recreation", got)
+		}
+		if err := f.reg.Rm(ctx, api.RmArgs{Checkout: "alpha"}); err != nil {
+			t.Fatal(err)
+		}
+		lower := t.TempDir()
+		if err := os.WriteFile(filepath.Join(lower, "x.txt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.reg.New(ctx, api.NewArgs{Dir: lower, Name: "alpha"}); err != nil {
+			t.Fatal(err)
+		}
+		f.read(t, "alpha/x.txt", content)
+		cmd := exec.Command("sh", "-c", "cat x.txt")
+		cmd.Dir = f.path("alpha")
+		out, err := cmd.Output()
+		if err != nil || string(out) != content {
+			t.Fatalf("command in recreated checkout working directory = %q, %v; want %q", out, err, content)
+		}
+	}
+}
 
 // TestChangesUnderneathShowWithinTTL checks that edits and checkout removals made
 // outside the mount reach it once the kernel's short caches expire.

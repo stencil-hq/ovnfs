@@ -141,7 +141,12 @@ type Config struct {
 	// Retire tells the file servers that checkout name, which held export slot
 	// (checkoutMeta.Slot), is going away, while the registry lock is held: it
 	// must not call back into the registry.
-	Retire  func(name string, slot uint16)
+	Retire func(name string, slot uint16)
+	// Removed tells the file servers that checkout name is gone from the
+	// registry, on every removal, failed or not, before its name can be
+	// reused: a checkout created under it must not be served from what they
+	// cached of this one. It is called without registry locks held.
+	Removed func(name string)
 	Changed func(name string, added bool)
 	// Memory keeps checkouts' small written files in memory until they spill
 	// into their uppers (see overlay.Memory); nil writes every file to disk,

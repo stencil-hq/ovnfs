@@ -22,6 +22,10 @@ type File struct {
 	ID   OID
 }
 
+// A gitlink in a snapshot points to a local descriptor containing the full
+// native tree name of an independently stored nested capture.
+const modeCapture = 0o160000
+
 // validMode reports whether mode is one of the snapshot tree entry modes.
 func validMode(mode uint32) bool {
 	return mode == ModeFile || mode == ModeExec || mode == ModeSymlink || mode == ModeDir
@@ -48,22 +52,25 @@ func sortKey(e Entry) string {
 	return e.Name
 }
 
-// PutTree sorts entries in git order (directories compare as name+"/"), encodes "<octal mode without leading zeros> <name>\x00<20 raw bytes>", stores and returns the id. Rejects empty/duplicate names and names containing '/' or NUL.
+// PutTree sorts entries in git order (directories compare as name+"/"), encodes "<octal mode without leading zeros> <name>\x00<raw id, 20 or 32 bytes>", stores and returns the id. Rejects empty/duplicate names and names containing '/' or NUL.
 // It also rejects "." and "..", unknown modes and malformed ids. Referenced objects need not be stored.
 func (s *Store) PutTree(entries []Entry) (OID, error) {
-	data, err := encodeTree(entries)
+	data, err := s.encodeTree(entries)
 	if err != nil {
 		return "", err
 	}
-	id, err := s.putData("tree", HashBytes("tree", data), data)
+	id, err := s.putData("tree", s.HashBytes("tree", data), data)
 	if err != nil {
 		return "", fmt.Errorf("put tree: %w", err)
 	}
 	return id, nil
 }
 
-// encodeTree validates entries and encodes them as a git tree body.
-func encodeTree(entries []Entry) ([]byte, error) {
+// encodeTree validates entries and encodes them as a git tree body. A
+// directory entry in the other format is stored as a link blob holding its id
+// and encoded with modeCapture; any other entry in the other format is an
+// error.
+func (s *Store) encodeTree(entries []Entry) ([]byte, error) {
 	sorted := slices.Clone(entries)
 	seen := make(map[string]struct{}, len(sorted))
 	for _, e := range sorted {
@@ -84,6 +91,16 @@ func encodeTree(entries []Entry) ([]byte, error) {
 	slices.SortFunc(sorted, func(a, b Entry) int { return strings.Compare(sortKey(a), sortKey(b)) })
 	var buf bytes.Buffer
 	for _, e := range sorted {
+		if e.ID.Format() != s.Format {
+			if e.Mode != ModeDir || s.other == nil {
+				return nil, fmt.Errorf("put tree: entry %q belongs to another object format", e.Name)
+			}
+			link, err := s.PutBytes([]byte(e.ID))
+			if err != nil {
+				return nil, err
+			}
+			e.Mode, e.ID = modeCapture, link
+		}
 		buf.WriteString(strconv.FormatUint(uint64(e.Mode), 8))
 		buf.WriteByte(' ')
 		buf.WriteString(e.Name)
@@ -96,14 +113,18 @@ func encodeTree(entries []Entry) ([]byte, error) {
 
 // ReadTree returns the entries of the stored tree id in git order; EmptyTree reads as no entries even if never stored.
 func (s *Store) ReadTree(id OID) ([]Entry, error) {
-	if id == EmptyTree {
+	s = s.For(id.Format())
+	if s == nil {
+		return nil, fmt.Errorf("no store for tree %s", id)
+	}
+	if id.IsEmptyTree() {
 		return nil, nil
 	}
 	data, err := s.treeBody(id)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := parseTree(data)
+	entries, err := s.parseTree(data)
 	if err != nil {
 		return nil, fmt.Errorf("read tree %s: %w", id, err)
 	}
@@ -126,20 +147,41 @@ func (s *Store) treeBody(id OID) ([]byte, error) {
 			return nil, fmt.Errorf("read tree: read object %s: %w", id, err)
 		}
 	}
-	if HashBytes("tree", data) != id {
+	if s.HashBytes("tree", data) != id {
 		return nil, fmt.Errorf("read tree %s: %w", id, errCorrupt)
 	}
 	return data, nil
 }
 
+func (s *Store) captureTree(link OID) (OID, error) {
+	data, err := s.load(link)
+	if err != nil {
+		return "", err
+	}
+	id := OID(data)
+	if !id.Valid() || id.Format() == s.Format || s.other == nil || s.HashBytes("blob", data) != link {
+		return "", fmt.Errorf("invalid nested capture %s", link)
+	}
+	return id, nil
+}
+
 // parseTree decodes a git tree body, validating every entry.
-func parseTree(data []byte) ([]Entry, error) {
+func (s *Store) parseTree(data []byte) ([]Entry, error) {
 	var entries []Entry
-	err := walkTree(data, func(mode uint32, name []byte, id rawID) error {
+	err := s.walkTree(data, func(mode uint32, name []byte, id rawID) error {
 		if err := checkName(string(name)); err != nil {
 			return err
 		}
-		entries = append(entries, Entry{Name: string(name), Mode: mode, ID: id.oid()})
+		oid := id.oid()
+		if mode == modeCapture {
+			var err error
+			oid, err = s.captureTree(oid)
+			if err != nil {
+				return err
+			}
+			mode = ModeDir
+		}
+		entries = append(entries, Entry{Name: string(name), Mode: mode, ID: oid})
 		return nil
 	})
 	return entries, err
@@ -147,7 +189,8 @@ func parseTree(data []byte) ([]Entry, error) {
 
 // walkTree calls fn with each entry of a git tree body in order, its name a
 // view of data; it validates modes and framing, not names.
-func walkTree(data []byte, fn func(mode uint32, name []byte, id rawID) error) error {
+func (f Format) walkTree(data []byte, fn func(mode uint32, name []byte, id rawID) error) error {
+	width := f.Size()
 	for len(data) > 0 {
 		sp := bytes.IndexByte(data, ' ')
 		if sp < 0 {
@@ -160,18 +203,18 @@ func walkTree(data []byte, fn func(mode uint32, name []byte, id rawID) error) er
 			}
 			mode = mode<<3 | uint32(c-'0')
 		}
-		if !validMode(mode) {
+		if !validMode(mode) && mode != modeCapture {
 			return fmt.Errorf("bad entry mode %q", data[:sp])
 		}
 		data = data[sp+1:]
 		nul := bytes.IndexByte(data, 0)
-		if nul < 0 || len(data) < nul+1+20 {
+		if nul < 0 || len(data) < nul+1+width {
 			return fmt.Errorf("truncated entry")
 		}
-		if err := fn(mode, data[:nul], rawID(data[nul+1:nul+21])); err != nil {
+		if err := fn(mode, data[:nul], binaryID(data[nul+1:nul+1+width])); err != nil {
 			return err
 		}
-		data = data[nul+21:]
+		data = data[nul+1+width:]
 	}
 	return nil
 }
@@ -196,7 +239,7 @@ func (s *Store) flatten(id OID, dir string, files map[string]File) error {
 		if dir != "" {
 			p = dir + "/" + e.Name
 		}
-		if e.Mode == ModeDir && e.ID != EmptyTree {
+		if e.Mode == ModeDir && !e.ID.IsEmptyTree() {
 			if err := s.flatten(e.ID, p, files); err != nil {
 				return err
 			}
@@ -209,13 +252,14 @@ func (s *Store) flatten(id OID, dir string, files map[string]File) error {
 
 // buildNode is one directory while Build assembles the implied tree.
 type buildNode struct {
+	store *Store
 	files map[string]File
 	dirs  map[string]*buildNode
 }
 
 // newBuildNode returns an empty directory node.
-func newBuildNode() *buildNode {
-	return &buildNode{files: map[string]File{}, dirs: map[string]*buildNode{}}
+func newBuildNode(s *Store) *buildNode {
+	return &buildNode{store: s, files: map[string]File{}, dirs: map[string]*buildNode{}}
 }
 
 // Build writes every implied directory tree bottom-up and returns the root id; a leaf that is also a parent of another leaf is an error.
@@ -223,12 +267,17 @@ func newBuildNode() *buildNode {
 // Sweep keeps everything the root reaches for as long as it keeps objects
 // stored at the moment Build returned, so the caller may record the root later.
 func (s *Store) Build(files map[string]File) (OID, error) {
-	root := newBuildNode()
+	return s.BuildCaptures(files, nil)
+}
+
+// BuildCaptures links the native tree of each nested repository into its parent.
+func (s *Store) BuildCaptures(files map[string]File, formats map[string]Format) (OID, error) {
+	root := newBuildNode(s)
 	for p, f := range files {
 		if !validMode(f.Mode) || !f.ID.Valid() {
 			return "", fmt.Errorf("build: %q has mode %o id %q", p, f.Mode, f.ID)
 		}
-		if f.Mode == ModeDir && f.ID != EmptyTree {
+		if f.Mode == ModeDir && !f.ID.IsEmptyTree() {
 			return "", fmt.Errorf("build: directory leaf %q is not the empty tree", p)
 		}
 		if p == "" {
@@ -236,13 +285,23 @@ func (s *Store) Build(files map[string]File) (OID, error) {
 		}
 		parts := strings.Split(p, "/")
 		n := root
+		end := 0
 		for i, name := range parts {
+			end += len(name)
+			format, boundary := formats[p[:end]]
+			end++
 			if err := checkName(name); err != nil {
 				return "", fmt.Errorf("build: path %q: %w", p, err)
 			}
 			if i == len(parts)-1 {
 				if _, ok := n.dirs[name]; ok {
 					return "", fmt.Errorf("build: %q is both a leaf and a directory", p)
+				}
+				if f.Mode == ModeDir {
+					if !boundary {
+						format = n.store.Format
+					}
+					f.ID = format.EmptyTree()
 				}
 				n.files[name] = f
 				break
@@ -252,7 +311,14 @@ func (s *Store) Build(files map[string]File) (OID, error) {
 			}
 			child := n.dirs[name]
 			if child == nil {
-				child = newBuildNode()
+				target := n.store
+				if boundary {
+					target = s.For(format)
+					if target == nil {
+						return "", fmt.Errorf("no store for nested capture %s", p[:end-1])
+					}
+				}
+				child = newBuildNode(target)
 				n.dirs[name] = child
 			}
 			n = child
@@ -292,15 +358,24 @@ func (w *TreeWriter) Put(entries []Entry) (OID, error) {
 
 // PutLike stores entries, using the same-path parent tree like as a delta base when beneficial.
 func (w *TreeWriter) PutLike(entries []Entry, like OID) (OID, error) {
-	data, err := encodeTree(entries)
+	return w.PutIn(w.s.Format, entries, like)
+}
+
+// PutIn writes a changed directory in its owning repository's format.
+func (w *TreeWriter) PutIn(format Format, entries []Entry, like OID) (OID, error) {
+	s := w.s.For(format)
+	if s == nil {
+		return "", fmt.Errorf("no store for object format %d", format)
+	}
+	data, err := s.encodeTree(entries)
 	if err != nil {
 		return "", err
 	}
-	id := HashBytes("tree", data)
-	if w.s.knownTree(id) {
+	id := s.HashBytes("tree", data)
+	if s.knownTree(id) {
 		return id, nil
 	}
-	if _, err := w.s.putLikeKind("tree", data, like); err != nil {
+	if _, err := s.putLikeKind("tree", data, like); err != nil {
 		return "", fmt.Errorf("put tree: %w", err)
 	}
 	return id, nil
@@ -320,17 +395,17 @@ func (s *Store) buildTree(n *buildNode) (OID, error) {
 		entries = append(entries, Entry{Name: name, Mode: f.Mode, ID: f.ID})
 	}
 	for name, child := range n.dirs {
-		id, err := s.buildTree(child)
+		id, err := child.store.buildTree(child)
 		if err != nil {
 			return "", err
 		}
 		entries = append(entries, Entry{Name: name, Mode: ModeDir, ID: id})
 	}
-	data, err := encodeTree(entries)
+	data, err := s.encodeTree(entries)
 	if err != nil {
 		return "", err
 	}
-	id := HashBytes("tree", data)
+	id := s.HashBytes("tree", data)
 	if s.knownTree(id) {
 		return id, nil
 	}

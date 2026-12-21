@@ -76,8 +76,9 @@ func encodeDelta(id rawID, data []byte, base rawID, dict []byte, at int64) ([]by
 	if err := enc.ResetWithOptions(nil, zstd.WithEncoderDictRaw(0, dict)); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, frameHeader+len(base))
-	copy(buf[frameHeader:], base[:])
+	header := id.format().header()
+	buf := make([]byte, header+base.format().Size())
+	copy(buf[header:], base[:])
 	buf = enc.EncodeAll(data, buf)
 	if len(dict) > deltaDefaultSpan {
 		releaseDict(enc)
@@ -124,14 +125,14 @@ func (s *Store) decodeDelta(id rawID, e packed, frame []byte, depth int) ([]byte
 	if err := d.ResetWithOptions(nil, zstd.WithDecoderDictRaw(0, dict)); err != nil {
 		return nil, err
 	}
-	data, err := d.DecodeAll(frame[frameHeader+len(base):], make([]byte, 0, e.raw))
+	data, err := d.DecodeAll(frame[s.header()+s.Format.Size():], make([]byte, 0, e.raw))
 	// Drop the dictionary so the pooled decoder does not pin the base's content.
 	d.ResetWithOptions(nil, zstd.WithDecoderDictDelete())
 	kind := "blob"
 	if e.flags&frameTree != 0 {
 		kind = "tree"
 	}
-	if err != nil || len(data) != int(e.raw) || rawOf(HashBytes(kind, data)) != id {
+	if err != nil || len(data) != int(e.raw) || rawOf(s.HashBytes(kind, data)) != id {
 		return nil, errCorrupt
 	}
 	return data, nil
@@ -187,13 +188,16 @@ func (s *Store) putLike(data []byte, like OID) (OID, error) {
 
 // putLikeKind verifies the base's hash domain before encoding a typed delta.
 func (s *Store) putLikeKind(kind string, data []byte, like OID) (OID, error) {
-	id := HashBytes(kind, data)
+	if err := s.create(); err != nil {
+		return "", err
+	}
+	id := s.HashBytes(kind, data)
 	tree := kind == "tree"
 	if s.touch(id, nil, tree) {
 		return id, nil
 	}
 	plainObject := func() (OID, error) { return s.putData(kind, id, data) }
-	if !like.Valid() || len(data) > deltaMax {
+	if !like.Valid() || like.Format() != s.Format || len(data) > deltaMax {
 		return plainObject()
 	}
 	if s.packs.depth(rawOf(like)) >= deltaDepth {
@@ -214,7 +218,7 @@ func (s *Store) putLikeKind(kind string, data []byte, like OID) (OID, error) {
 			return plainObject()
 		}
 	}
-	if HashBytes(kind, dict) != like {
+	if s.HashBytes(kind, dict) != like {
 		return plainObject()
 	}
 	at := time.Now().UnixNano()
@@ -225,11 +229,11 @@ func (s *Store) putLikeKind(kind string, data []byte, like OID) (OID, error) {
 	if tree {
 		sealFrame(delta, rawOf(id), delta[24]|frameTree, len(data), at)
 	}
-	stored := len(delta) - frameHeader
+	stored := len(delta) - s.header()
 	var plain []byte
 	if len(data) <= cloneFile {
 		plain = encodeFrame(rawOf(id), data, at, 0)
-		if stored > (len(plain)-frameHeader)/2 {
+		if stored > (len(plain)-s.header())/2 {
 			return id, s.putFrame(id, plain, nil, tree)
 		}
 	} else if stored > cloneFile || stored > len(data)/2 {

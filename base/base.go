@@ -15,9 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,6 +51,10 @@ type Meta struct {
 	PrivateRevision bool `json:"private_revision,omitempty"`
 	// RevisionHidden records hidden roots and their rule positions in the frozen lock.
 	RevisionHidden map[string]int `json:"revision_hidden,omitempty"`
+	// Formats maps the root of each nested repository to its object format:
+	// snapshot trees change stores there (see Format). A capture taken before
+	// native SHA-256 support has none and keeps the store's format throughout.
+	Formats map[string]store.Format `json:"formats,omitempty"`
 }
 
 // Remote marks a base attached from another machine: there is no local folder,
@@ -138,6 +144,7 @@ func CreateRevision(ctx context.Context, c Config, o source.Options, revision *g
 	if err != nil {
 		return nil, nil, err
 	}
+	c.Store = c.Store.For(res.Tree.Format())
 	work := res
 	var projection revisionProjection
 	if revision != nil {
@@ -284,9 +291,10 @@ func migrate(c Config, m Meta) (*Base, error) {
 }
 
 // create publishes the capture index of res and serves the base from it. A
-// capture just taken brings the domains it read; one loaded from disk reads
-// them again. Either way their indexes are released once the capture index
-// holds the tracked paths.
+// capture just taken brings the domains it read, and its formats; one loaded
+// from disk reads the domains again but keeps the formats of m, which its tree
+// was built with, whatever formats its repositories use now. Either way their
+// indexes are released once the capture index holds the tracked paths.
 func create(c Config, m Meta, res *source.Result) (*Base, error) {
 	if res.Domains == nil {
 		domains, err := source.NewDomains(m.Dir, available(c, m, res.Repos), nil)
@@ -294,6 +302,8 @@ func create(c Config, m Meta, res *source.Result) (*Base, error) {
 			return nil, err
 		}
 		res.Domains = domains
+	} else if m.Remote == nil {
+		m.Formats = res.Domains.Formats()
 	}
 	if err := writeCaptureIndex(c.StateDir, res); err != nil {
 		return nil, fmt.Errorf("base %s: %w", m.ID, err)
@@ -323,6 +333,7 @@ func available(c Config, m Meta, repos []source.Repo) []source.Repo {
 
 // newBase serves an open capture index.
 func newBase(c Config, m Meta, x *captureIndex, stats api.Capture, domains *source.Domains) *Base {
+	c.Store = c.Store.For(m.Tree.Format())
 	m.ForkTime = m.ForkTime.UTC()
 	roots, fenced, nestedGit := cacheRootsOf(x)
 	b := &Base{config: c, meta: m, index: x, stats: stats, domains: domains, objects: make(map[string]*git.Objects), cacheRoots: roots, fencedRoots: fenced, gitRoots: nestedGit, caches: make(map[string]*Caches), closing: make(chan struct{})}
@@ -337,6 +348,7 @@ func (b *Base) Meta() Meta {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	m := b.meta
+	m.Formats = maps.Clone(m.Formats)
 	if m.Remote != nil {
 		r := *m.Remote
 		r.Origins = slices.Clone(r.Origins)
@@ -388,6 +400,18 @@ func (b *Base) Domains() *source.Domains { return b.domains }
 
 // Store returns the object store holding the capture's blobs.
 func (b *Base) Store() *store.Store { return b.config.Store }
+
+// Format returns the object format of the repository containing p: that of
+// the innermost nested repository root strictly above it, found by looking up
+// p's ancestors, else the store's. A directory's own format is that of p+"/".
+func (b *Base) Format(p string) store.Format {
+	for i := strings.LastIndexByte(p, '/'); i > 0; i = strings.LastIndexByte(p[:i], '/') {
+		if format, ok := b.meta.Formats[p[:i]]; ok {
+			return format
+		}
+	}
+	return b.config.Store.Format
+}
 
 // Blob reads a captured blob: from the store, else from the git objects of the
 // repository holding p, else (remote bases) from the source machine. A leaf a

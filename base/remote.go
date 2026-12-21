@@ -52,7 +52,7 @@ func CreateRemote(c Config, res source.Result, r Remote) (*Base, error) {
 	if err := os.MkdirAll(c.StateDir, 0o700); err != nil {
 		return nil, err
 	}
-	m := Meta{ID: c.ID, ForkTime: time.Now().UTC(), Tree: res.Tree, Remote: &r}
+	m := Meta{ID: c.ID, ForkTime: time.Now().UTC(), Tree: res.Tree, Remote: &r, Formats: res.Formats}
 	return create(c, m, &res)
 }
 
@@ -85,7 +85,7 @@ func (r *remoteState) fromMirror(p string, id store.OID) bool {
 	data, err := r.b.config.Mirror.Blob(id)
 	if err == nil {
 		var got store.OID
-		if got, err = r.b.config.Store.PutBytes(data); err == nil && got != id {
+		if got, err = r.b.config.Store.For(id.Format()).PutBytes(data); err == nil && got != id {
 			err = fmt.Errorf("content hashes to %s", got)
 		}
 	}

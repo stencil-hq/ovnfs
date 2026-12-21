@@ -94,7 +94,7 @@ func (r *Registry) MergePull(ctx context.Context, args api.PullArgs, from store.
 				return api.PullReply{}, failure("invalid", "remote pull contains invalid mode for %s", p)
 			}
 			data, ok := pulled.Data[f.ID]
-			if !ok || store.HashBytes("blob", data) != f.ID {
+			if !ok || f.ID.Format().HashBytes("blob", data) != f.ID {
 				return api.PullReply{}, failure("invalid", "remote pull contains missing or corrupt content for %s", p)
 			}
 		}
@@ -186,7 +186,7 @@ func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.Pu
 		advance(bases, c.Path, theirs, o)
 	}
 	err = reportPending(&reply.ApplyReply, bases, seen, func(p string) (bool, error) {
-		ours, current, _, err := overlayLeaf(h.fs, p)
+		ours, current, _, err := overlayLeaf(h.fs, p, h.base.view.Format(p))
 		return regular(ours) && hasMarkers(current), err
 	})
 	if err != nil {
@@ -216,7 +216,7 @@ func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []b
 			return 0, "", nil, before, err
 		}
 	}
-	ours, current, isDir, err := overlayLeaf(fs, p)
+	ours, current, isDir, err := overlayLeaf(fs, p, h.base.view.Format(p))
 	if err != nil {
 		return 0, "", nil, before, err
 	}
@@ -256,7 +256,7 @@ func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []b
 }
 
 // overlayLeaf reads only the local paths a pull needs to compare.
-func overlayLeaf(fs *overlay.FS, p string) (store.File, []byte, bool, error) {
+func overlayLeaf(fs *overlay.FS, p string, format store.Format) (store.File, []byte, bool, error) {
 	info, err := fs.Lstat(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return store.File{}, nil, false, nil
@@ -289,7 +289,7 @@ func overlayLeaf(fs *overlay.FS, p string) (store.File, []byte, bool, error) {
 			return store.File{}, nil, false, err
 		}
 	}
-	return store.File{Mode: mode, ID: store.HashBytes("blob", data)}, data, false, nil
+	return store.File{Mode: mode, ID: format.HashBytes("blob", data)}, data, false, nil
 }
 
 // placeOverlay writes through the overlay so its index and deletion markers stay current.

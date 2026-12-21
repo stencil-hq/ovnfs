@@ -3,7 +3,6 @@ package git
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -98,23 +97,26 @@ func redact(remote string) string {
 	return u.String()
 }
 
-// InitBare opens the bare repository at dir, creating it first as `git init
-// --bare` would if needed.
-func InitBare(dir string) (*Repo, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	var h *repo.Repository
-	_, err := os.Stat(filepath.Join(dir, "HEAD"))
-	if errors.Is(err, os.ErrNotExist) {
-		h, err = repo.InitBare(dir)
-	} else {
-		h, err = repo.Open(dir)
-	}
+// InitBare opens or creates a mirror for commit. Keep using the original
+// mirror for its format and put the other format in a separate repository.
+func InitBare(dir, commit string) (*Repo, error) {
+	id, err := object.ParseID(commit)
 	if err != nil {
 		return nil, err
 	}
-	return newRepo(h), nil
+	for _, name := range []string{dir, dir + "." + id.Format().String()} {
+		if err := os.MkdirAll(name, 0o700); err != nil {
+			return nil, err
+		}
+		h, err := repo.InitBare(name, id.Format())
+		if err != nil {
+			return nil, err
+		}
+		if h.Format == id.Format() {
+			return newRepo(h), nil
+		}
+	}
+	return nil, fmt.Errorf("no %s mirror at %s", id.Format(), dir)
 }
 
 // HasOrigin reports whether an earlier FetchOrigin stored commit in this repository.

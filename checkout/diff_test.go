@@ -111,9 +111,17 @@ func TestDiffOfPaths(t *testing.T) {
 // does: edited, added and deleted text, binary files added and changed, and names
 // git has to quote.
 func TestBinaryPatchAppliesWithGit(t *testing.T) {
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			testBinaryPatchAppliesWithGit(t, format)
+		})
+	}
+}
+
+func testBinaryPatchAppliesWithGit(t *testing.T, format string) {
 	f := newFixture(t)
 	dir := folder(t, map[string]string{"a.txt": "one\ntwo\n", "gone.txt": "bye\n", "blob.bin": "\x00\x01old"})
-	gitRun(t, dir, "init", "-q", "-b", "main")
+	gitRun(t, dir, "init", "-q", "-b", "main", "--object-format="+format)
 	gitRun(t, dir, "config", "core.autocrlf", "false")
 	gitRun(t, dir, "add", "--all")
 	gitRun(t, dir, "commit", "-qm", "init")

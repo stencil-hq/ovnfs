@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,268 @@ import (
 	"time"
 )
 
+func TestMixedCaptureSurvivesReopenAndSweep(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "store")
+	legacy, err := Open(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := legacy.PutBytes([]byte("legacy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := OpenPair(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Has(old) || old.Format() != SHA1 || st.Format != SHA1 {
+		t.Fatal("opening the pair lost the legacy blob or selected the wrong default")
+	}
+	native, err := st.For(SHA256).PutBytes([]byte("native"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, outer := range []Format{SHA1, SHA256} {
+		parent, child := old, native
+		if outer == SHA256 {
+			parent, child = native, old
+		}
+		files := map[string]File{
+			"a":        {Mode: ModeFile, ID: parent},
+			"nested/b": {Mode: ModeFile, ID: child},
+		}
+		tree, err := st.For(outer).BuildCaptures(files, map[string]Format{"nested": child.Format()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The process whose first write created the sibling sweeps both stores too.
+		if _, err := st.Sweep([]OID{tree}, time.Now().Add(time.Hour)); err != nil || !st.Has(child) || !st.Has(parent) {
+			t.Fatalf("format %d: Sweep before reopening kept parent %v, child %v: %v", outer, st.Has(parent), st.Has(child), err)
+		}
+		st, err = OpenPair(dir, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Sweep([]OID{tree}, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.Flatten(tree)
+		if err != nil || tree.Format() != outer || got["a"] != files["a"] || got["nested/b"] != files["nested/b"] || !st.Has(child) || !st.Has(parent) {
+			t.Fatalf("format %d: %s flattened to %v: %v", outer, tree, got, err)
+		}
+	}
+}
+
+// TestPairCreatesSiblingOnFirstWrite leaves the other format's store of a
+// fresh or legacy pair absent while the pair is only read, swept and
+// reopened, and creates it for concurrent first writes, which a reopened pair
+// reads back.
+func TestPairCreatesSiblingOnFirstWrite(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint("legacy=", legacy), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "store")
+			primary, other, sibling := SHA256, SHA1, dir+".sha1"
+			if legacy {
+				primary, other, sibling = SHA1, SHA256, dir+".sha256"
+				if _, err := Open(dir, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			absent := func(after string) {
+				t.Helper()
+				if _, err := os.Lstat(sibling); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s created %s: %v", after, filepath.Base(sibling), err)
+				}
+			}
+			st, err := OpenPair(dir, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Format != primary {
+				t.Fatalf("pair opened in format %d, want %d", st.Format, primary)
+			}
+			absent("OpenPair")
+			missing := other.HashBytes("blob", []byte("never stored"))
+			for _, reader := range []*Store{st, st.For(other)} {
+				if reader.Has(missing) {
+					t.Error("Has reported an absent object")
+				}
+				if _, err := reader.ReadBlob(missing); err == nil {
+					t.Error("ReadBlob read an absent object")
+				}
+				if r, err := reader.Open(missing); err == nil {
+					r.Close()
+					t.Error("Open opened an absent object")
+				}
+				if _, err := reader.Size(missing); err == nil {
+					t.Error("Size reported an absent object")
+				}
+			}
+			absent("reading absent objects")
+			if _, err := st.Sweep(nil, time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			absent("Sweep")
+			if st, err = OpenPair(dir, 0); err != nil {
+				t.Fatal(err)
+			}
+			absent("reopening the pair")
+
+			// Writers race to create the sibling, through a handle taken
+			// before it existed and through handles taken meanwhile.
+			early := st.For(other)
+			bodies := make([][]byte, 8)
+			ids := make([]OID, len(bodies))
+			var wg sync.WaitGroup
+			for i := range bodies {
+				bodies[i] = fmt.Appendf(nil, "first write %d", i)
+				wg.Go(func() {
+					writer := early
+					if i%2 == 1 {
+						writer = st.For(other)
+					}
+					id, err := writer.PutBytes(bodies[i])
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					ids[i] = id
+				})
+			}
+			wg.Wait()
+			if t.Failed() {
+				return
+			}
+			for _, reopened := range []bool{false, true} {
+				if reopened {
+					if st, err = OpenPair(dir, 0); err != nil {
+						t.Fatal(err)
+					}
+					if st.Format != primary {
+						t.Fatalf("reopened pair in format %d, want %d", st.Format, primary)
+					}
+				}
+				for i, id := range ids {
+					if want := other.HashBytes("blob", bodies[i]); id != want {
+						t.Fatalf("first write %d stored as %s, want %s", i, id, want)
+					}
+					mustRead(t, st, id, bodies[i])
+				}
+			}
+		})
+	}
+}
+
+// TestOpenRefusesOtherFormat refuses to open a legacy SHA-1 store as SHA-256
+// or a SHA-256 store as SHA-1, leaving each to open as a pair in its own
+// format with its objects.
+func TestOpenRefusesOtherFormat(t *testing.T) {
+	for _, format := range []Format{SHA1, SHA256} {
+		dir := filepath.Join(t.TempDir(), "store")
+		st, err := format.Open(dir, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := []byte("stored before")
+		id, err := st.PutBytes(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrong := SHA256
+		if format == SHA256 {
+			wrong = SHA1
+		}
+		if _, err := wrong.Open(dir, 0); err == nil {
+			t.Errorf("format %d store opened as format %d", format, wrong)
+		}
+		pair, err := OpenPair(dir, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pair.Format != format {
+			t.Fatalf("format %d store opened as a pair in format %d", format, pair.Format)
+		}
+		mustRead(t, pair, id, body)
+	}
+}
+
+// TestOpenPairAfterInterruptedMarker opens a pair whose SHA-256 store stopped
+// initializing before its format marker was complete: with no, an empty or a
+// partial marker, alone or as the sibling of a legacy store. The pair keeps
+// its format across reopens and stores and reads both formats.
+func TestOpenPairAfterInterruptedMarker(t *testing.T) {
+	for _, sibling := range []bool{false, true} {
+		t.Run(fmt.Sprint("sibling=", sibling), func(t *testing.T) {
+			for _, marker := range []string{"none", "empty", "partial"} {
+				t.Run(marker, func(t *testing.T) {
+					dir := filepath.Join(t.TempDir(), "store")
+					interrupted := dir
+					if sibling {
+						if _, err := Open(dir, 0); err != nil {
+							t.Fatal(err)
+						}
+						interrupted = dir + ".sha256"
+					}
+					if err := os.MkdirAll(interrupted, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					switch marker {
+					case "empty":
+						err = os.WriteFile(filepath.Join(interrupted, "format"), nil, 0o444)
+					case "partial":
+						err = os.WriteFile(filepath.Join(interrupted, "format"), []byte("sha2"), 0o444)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					st, err := OpenPair(dir, 0)
+					if err != nil {
+						t.Fatalf("OpenPair after an interrupted initialization: %v", err)
+					}
+					format := st.Format
+					if sibling && format != SHA1 {
+						t.Fatalf("legacy store opened in format %d", format)
+					}
+					bodies := map[Format][]byte{SHA1: []byte("sha-1 blob"), SHA256: []byte("sha-256 blob")}
+					ids := map[Format]OID{}
+					for f, body := range bodies {
+						id, err := st.For(f).PutBytes(body)
+						if err != nil {
+							t.Fatalf("format %d: %v", f, err)
+						}
+						if want := f.HashBytes("blob", body); id != want {
+							t.Fatalf("format %d blob stored as %s, want %s", f, id, want)
+						}
+						ids[f] = id
+					}
+					if st, err = OpenPair(dir, 0); err != nil {
+						t.Fatal(err)
+					}
+					if st.Format != format {
+						t.Fatalf("reopened pair in format %d, first opened in %d", st.Format, format)
+					}
+					for f, id := range ids {
+						mustRead(t, st, id, bodies[f])
+					}
+				})
+			}
+		})
+	}
+}
+
+// eachFormat runs test as a subtest for SHA-1 and for SHA-256.
+func eachFormat(t *testing.T, test func(t *testing.T, format Format)) {
+	t.Helper()
+	for _, format := range []Format{SHA1, SHA256} {
+		name := "sha1"
+		if format == SHA256 {
+			name = "sha256"
+		}
+		t.Run(name, func(t *testing.T) { test(t, format) })
+	}
+}
+
 // openStore opens a fresh store with a 64 MiB blob cache in a temp directory.
 func openStore(t *testing.T) *Store {
 	t.Helper()
@@ -23,7 +286,13 @@ func openStore(t *testing.T) *Store {
 // openStoreCache opens a fresh store with the given cache budget in a temp directory.
 func openStoreCache(t *testing.T, cache int64) *Store {
 	t.Helper()
-	s, err := Open(t.TempDir(), cache)
+	return openFormat(t, SHA1, cache)
+}
+
+// openFormat opens a fresh store of format with the given cache budget in a temp directory.
+func openFormat(t *testing.T, format Format, cache int64) *Store {
+	t.Helper()
+	s, err := format.Open(t.TempDir(), cache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +310,7 @@ func age(t *testing.T, s *Store, id OID, at time.Time) {
 		x.setAt(i, at.UnixNano())
 	} else if ok {
 		e.at = at.UnixNano()
-		s.packs.entries[r] = e
+		s.packs.entries.set(r, e)
 	}
 	s.packs.mu.Unlock()
 	s.packs.touchMu.Unlock()
@@ -56,9 +325,16 @@ func age(t *testing.T, s *Store, id OID, at time.Time) {
 // leaving any cached body.
 func forget(t *testing.T, s *Store, id OID) {
 	t.Helper()
+	r := rawOf(id)
 	s.packs.mu.Lock()
-	x, _, _, ok := s.packs.locate(rawOf(id))
-	delete(s.packs.entries, rawOf(id))
+	x, _, _, ok := s.packs.locate(r)
+	entries := newActiveMap(s.Format)
+	for raw, e := range s.packs.entries.all() {
+		if raw != r {
+			entries.set(raw, e)
+		}
+	}
+	s.packs.entries = entries
 	s.packs.mu.Unlock()
 	if x != nil {
 		t.Fatalf("%s is in a sealed pack", id)
@@ -87,7 +363,7 @@ func packedObjects(s *Store) map[rawID]packed {
 			}
 		}
 	}
-	for id, e := range s.packs.entries {
+	for id, e := range s.packs.entries.all() {
 		if _, ok := objects[id]; !ok {
 			objects[id] = e
 		}
@@ -391,7 +667,7 @@ func TestStageCopyChangedSize(t *testing.T) {
 			t.Fatal(err)
 		}
 		stage := filepath.Join(dir, fmt.Sprint("stage", opened))
-		id, size, err := stageCopy(in, opened, stage)
+		id, size, err := SHA1.stageCopy(in, opened, stage)
 		in.Close()
 		if err != nil {
 			t.Fatal(err)
