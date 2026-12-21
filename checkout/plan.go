@@ -9,6 +9,7 @@ import (
 	"github.com/stencil-hq/ovnfs/api"
 	"github.com/stencil-hq/ovnfs/git"
 	"github.com/stencil-hq/ovnfs/manifest"
+	"github.com/stencil-hq/ovnfs/overlay"
 	"github.com/stencil-hq/ovnfs/rules"
 	"github.com/stencil-hq/ovnfs/source"
 )
@@ -111,6 +112,26 @@ func (r *Registry) Explain(ctx context.Context, args api.ExplainArgs) (api.Expla
 // cleanRel normalizes a root-relative slash path.
 func cleanRel(p string) string { return strings.Trim(path.Clean("/"+p), "/") }
 
+// capturedPath returns p as the stack below a tree's parent knew it before the
+// layers' directory moves: each layer newest first maps a redirected directory
+// back to its origin.
+func capturedPath(layers []*overlay.Layer, p string) string {
+	for _, l := range layers {
+		for d := p; d != ""; {
+			if e, ok := l.Get(d); ok && e.Redirect != "" {
+				p = e.Redirect + p[len(d):]
+				break
+			}
+			i := strings.LastIndexByte(d, '/')
+			if i < 0 {
+				break
+			}
+			d = d[:i]
+		}
+	}
+	return p
+}
+
 // Plan computes what launching a folder or a checkout elsewhere would transfer, rebuild and leave behind.
 func (r *Registry) Plan(ctx context.Context, args api.PlanArgs) (api.PlanReply, error) {
 	resume, err := r.Quiesce(ctx)
@@ -138,7 +159,7 @@ func (r *Registry) Plan(ctx context.Context, args api.PlanArgs) (api.PlanReply, 
 		if err != nil {
 			return api.PlanReply{}, err
 		}
-		now, err := r.liveTree(h)
+		now, err := r.liveTreeBelow(h, true)
 		if err != nil {
 			return api.PlanReply{}, coded(err)
 		}
@@ -166,6 +187,7 @@ func (r *Registry) Plan(ctx context.Context, args api.PlanArgs) (api.PlanReply, 
 			if size, err := view.Store().Size(id); err == nil {
 				return source.Info{Size: size}
 			}
+			from.path = capturedPath(now.below, from.path)
 			info, _, _ := offeredInfo(view, from.path)
 			return info
 		}
