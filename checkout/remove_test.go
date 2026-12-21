@@ -469,3 +469,64 @@ func TestRemoveReleasesFreezeBeforeChanged(t *testing.T) {
 		t.Fatalf("file call on the removed checkout = %v; want not_found", err)
 	}
 }
+
+// TestRemovedRunsBeforeNameReuse checks the Removed callback runs before a
+// removed checkout's name can be reserved again, and that once it returns the
+// name can be reused for a valid new checkout.
+func TestRemovedRunsBeforeNameReuse(t *testing.T) {
+	f := newFixture(t)
+	oldDir := folder(t, map[string]string{"old.txt": "old\n"})
+	f.newCheckout(oldDir, "reuse")
+	if err := f.reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan string, 1)
+	release := make(chan struct{})
+	calls := make(chan string, 4)
+	reg, err := Open(Config{State: f.state, Mount: f.mount, Node: "n_remove_order", Memory: overlay.NewMemory(64<<20, 1<<20, 0), BlobCache: 64 << 20,
+		Removed: func(name string) {
+			calls <- name
+			entered <- name
+			<-release
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reg = reg
+	done := make(chan error, 1)
+	go func() { done <- reg.Rm(context.Background(), api.RmArgs{Checkout: "reuse"}) }()
+	select {
+	case name := <-entered:
+		if name != "reuse" {
+			t.Fatalf("Removed called for %q, want reuse", name)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the Removed callback")
+	}
+	newDir := folder(t, map[string]string{"new.txt": "new\n"})
+	if _, err := reg.New(context.Background(), api.NewArgs{Dir: newDir, Name: "reuse"}); err == nil ||
+		!strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("create during invalidation = %v, want already exists", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if name := <-calls; name != "reuse" {
+		t.Fatalf("Removed called for %q, want reuse", name)
+	}
+	select {
+	case name := <-calls:
+		t.Fatalf("duplicate Removed call for %q", name)
+	default:
+	}
+	if _, err := reg.New(context.Background(), api.NewArgs{Dir: newDir, Name: "reuse"}); err != nil {
+		t.Fatalf("create after invalidation: %v", err)
+	}
+	if got := f.read("reuse", "new.txt"); got != "new\n" {
+		t.Fatalf("recreated checkout new.txt = %q", got)
+	}
+	if got := f.read("reuse", "old.txt"); got != "<absent>" {
+		t.Fatalf("recreated checkout still reads old.txt = %q", got)
+	}
+}

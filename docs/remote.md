@@ -23,7 +23,7 @@ to its own copy-on-write upper, and `diff`, `snap` and `fork` work there.
 When a repository in the snapshot has an upstream, the offer also names its
 URL (without credentials) and a commit there: HEAD when the upstream contains
 it, else HEAD's merge base with the upstream. The remote fetches that commit,
-without history, into `mirror.git` in its state directory, in the background
+without history, into a mirror in its state directory, in the background
 and with this machine's git credentials (credential helpers, askpass programs,
 `http.extraHeader`, client certificates, cookies, ssh keys), through `git
 fetch` when git is installed and ovnfs's own fetch otherwise. It never prompts,
@@ -35,8 +35,14 @@ commit holds is read from the mirror, verified against its id like any fetched
 blob, and only edited and untracked files cross the link; opening a file the
 mirror holds prefetches nothing. A remote that cannot fetch (no network, no
 credentials, an unpushed commit) reports a fault and keeps reading over the
-link. Commits stay in the mirror across restarts and for later attaches; delete
-`mirror.git` to reclaim its space.
+link. Commits stay in the mirror across restarts and for later attaches.
+The first object format uses `mirror.git`. If you attach repositories of
+both formats, the other uses `mirror.git.sha1` or `mirror.git.sha256`.
+Delete the corresponding mirror to reclaim its space.
+
+SHA-1-only snapshots use link protocol version 5. SHA-256 and mixed-format
+snapshots require version 6 on both machines. An older peer refuses these
+snapshots rather than converting their object ids.
 
 The link reconnects with backoff while the source daemon runs and the checkout
 is there: removing the checkout on the source, with `rm` or `prune`, ends its

@@ -235,6 +235,7 @@ func newFold(b *baseRecord, st *store.Store, view source.View, set leafSet) fold
 
 // moved is what a directory a layer redirects shows from the levels below:
 // its origin's leaves, kept empty directories and class before the layer applies.
+// Its leaves are placed in the object formats of their new paths.
 type moved struct {
 	place func(dst string) error // puts the origin's leaves below dst
 	dirs  []string               // members of fold.dirs below the origin, relative to it
@@ -448,7 +449,7 @@ func (t *fold) hash(l *overlay.Layer, p string, e overlay.Entry, prev store.File
 		if prev.Mode == store.ModeFile || prev.Mode == store.ModeExec {
 			like = prev.ID
 		}
-		if id, err = t.hashHost(host, mode, like); err != nil || t.store == nil {
+		if id, err = t.hashHost(p, host, mode, like); err != nil || t.store == nil {
 			return err
 		}
 		ids := t.kept[l]
@@ -464,7 +465,9 @@ func (t *fold) hash(l *overlay.Layer, p string, e overlay.Entry, prev store.File
 
 // hashHost computes (and, with a store, keeps) the blob of a raw layer file or
 // symlink; a file is kept as a delta against like when that is smaller.
-func (t *fold) hashHost(host string, mode uint32, like store.OID) (store.OID, error) {
+func (t *fold) hashHost(p, host string, mode uint32, like store.OID) (store.OID, error) {
+	format := t.base.view.Format(p)
+	st := t.store.For(format)
 	if mode == store.ModeSymlink {
 		target, err := os.Readlink(host)
 		if err != nil {
@@ -472,20 +475,61 @@ func (t *fold) hashHost(host string, mode uint32, like store.OID) (store.OID, er
 		}
 		data := []byte(filepath.ToSlash(target)) // Windows returns backslashes; snapshots are portable
 		if t.store == nil {
-			return store.HashBytes("blob", data), nil
+			return format.HashBytes("blob", data), nil
 		}
-		return t.store.PutBytes(data)
+		return st.PutBytes(data)
 	}
 	if t.store == nil {
-		id, _, err := store.HashFile(host)
+		id, _, err := format.HashFile(host)
 		return id, err
 	}
 	if like != "" {
-		id, _, err := t.store.PutFileLike(host, like)
+		id, _, err := st.PutFileLike(host, like)
 		return id, err
 	}
-	id, _, err := t.store.PutFile(host)
+	id, _, err := st.PutFile(host)
 	return id, err
+}
+
+// keepsFormats reports whether moving a directory from o to d keeps every
+// leaf's object format: both lie in repositories of one format and no nested
+// repository root lies in either one.
+func (t *fold) keepsFormats(o, d string) bool {
+	if t.base.view.Format(o+"/") != t.base.view.Format(d+"/") {
+		return false
+	}
+	for root := range t.base.view.Meta().Formats {
+		if strings.HasPrefix(root+"/", o+"/") || strings.HasPrefix(root+"/", d+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+// native returns f named in the object format of p's repository, as a leaf
+// moved across a format change is stored; empty directories only take their
+// new format's empty tree. read returns f's content. A leaf already named in
+// p's format is returned unchanged, so same-format moves reuse the parent's
+// trees.
+func (t *fold) native(p string, f store.File, read func() ([]byte, error)) (store.File, error) {
+	if f.Mode == store.ModeDir {
+		f.ID = t.base.view.Format(p + "/").EmptyTree()
+		return f, nil
+	}
+	format := t.base.view.Format(p)
+	if f.ID.Format() == format {
+		return f, nil
+	}
+	data, err := read()
+	if err != nil {
+		return store.File{}, err
+	}
+	if t.store == nil {
+		f.ID = format.HashBytes("blob", data)
+		return f, nil
+	}
+	f.ID, err = t.store.For(format).PutBytes(data)
+	return f, err
 }
 
 // remove drops p and everything below it.
@@ -514,10 +558,31 @@ type tree struct {
 }
 
 // supply names where a leaf's content is read: the entry at path of layer, or
-// with no layer the parent tree's leaf at path (a directory moved it).
+// with no layer the parent tree's leaf at path (a directory moved it). id is
+// the leaf's blob when it is no longer the parent's: content named in another
+// object format is still read from the blob it had.
 type supply struct {
 	layer *overlay.Layer
 	path  string
+	id    store.OID
+}
+
+// read returns the leaf's content where it is supplied.
+func (s supply) read(b *baseRecord, f store.File) ([]byte, error) {
+	if f.ID == "" || f.Mode == store.ModeDir {
+		return nil, nil
+	}
+	if s.layer != nil {
+		if f.Mode == store.ModeSymlink {
+			target, err := s.layer.Readlink(s.path)
+			return []byte(target), err
+		}
+		return s.layer.ReadFile(s.path)
+	}
+	if s.id != "" {
+		f.ID = s.id
+	}
+	return b.view.Blob(s.path, f.ID)
 }
 
 // supplier returns where the leaf at p is read.
@@ -547,7 +612,7 @@ func (t *tree) leaf(p string) (store.File, bool, error) {
 
 // put lists the leaf at p.
 func (t *tree) put(p string, f store.File, l *overlay.Layer) error {
-	t.files[p], t.from[p] = f, supply{l, p}
+	t.files[p], t.from[p] = f, supply{layer: l, path: p}
 	t.added.add(p)
 	return nil
 }
@@ -590,8 +655,20 @@ func (t *tree) capture(p string) (func(dst string) error, error) {
 		below[q[len(p):]] = held{t.files[q], t.supplier(q)}
 	}
 	return func(dst string) error {
+		convert := !t.keepsFormats(p, dst)
 		for rel, h := range below {
-			t.files[dst+rel], t.from[dst+rel] = h.f, h.s
+			f, s := h.f, h.s
+			if convert {
+				native, err := t.native(dst+rel, f, func() ([]byte, error) { return s.read(t.base, f) })
+				if err != nil {
+					return err
+				}
+				if native != f && native.Mode != store.ModeDir && s.id == "" {
+					s.id = f.ID
+				}
+				f = native
+			}
+			t.files[dst+rel], t.from[dst+rel] = f, s
 			t.added.add(dst + rel)
 		}
 		return nil
@@ -612,7 +689,7 @@ func (t *tree) finish() map[string]store.File {
 	}
 	for d := range t.dirs.all() {
 		if !parents[d] {
-			t.files[d] = store.File{Mode: store.ModeDir, ID: store.EmptyTree}
+			t.files[d] = store.File{Mode: store.ModeDir, ID: t.base.view.Format(d + "/").EmptyTree()}
 			for q := path.Dir(d); q != "." && !parents[q]; q = path.Dir(q) {
 				parents[q] = true
 			}
@@ -666,7 +743,7 @@ func (t *snapTree) load(d *snapDir) error {
 	}
 	d.kids = make(map[string]*snapKid, len(entries))
 	for _, e := range entries {
-		if e.Mode == store.ModeDir && e.ID != store.EmptyTree {
+		if e.Mode == store.ModeDir && !e.ID.IsEmptyTree() {
 			d.kids[e.Name] = &snapKid{dir: &snapDir{id: e.ID}}
 		} else {
 			d.kids[e.Name] = &snapKid{leaf: store.File{Mode: e.Mode, ID: e.ID}}
@@ -725,7 +802,7 @@ func (t *snapTree) leaf(p string) (store.File, bool, error) {
 	case k.dir == nil:
 		return k.leaf, true, nil
 	case k.dir.emptyLeaf:
-		return store.File{Mode: store.ModeDir, ID: store.EmptyTree}, true, nil
+		return store.File{Mode: store.ModeDir, ID: t.base.view.Format(p + "/").EmptyTree()}, true, nil
 	}
 	return store.File{}, false, nil
 }
@@ -759,8 +836,9 @@ func (t *snapTree) drop(p string) error {
 	return nil
 }
 
-// capture keeps a copy of the directory at p that later changes do not reach;
-// it reads no stored tree the fold has not read.
+// capture keeps a copy of the directory at p that later changes do not reach.
+// Same-format moves reuse the stored trees unread; a move across a format
+// change reads the copy to name its leaves in the formats of dst's paths.
 func (t *snapTree) capture(p string) (func(dst string) error, error) {
 	_, k, err := t.find(p, false)
 	if err != nil || k == nil || k.dir == nil {
@@ -777,10 +855,51 @@ func (t *snapTree) capture(p string) (func(dst string) error, error) {
 			// dst stays an empty-directory leaf if it was one.
 			below.emptyLeaf = k.dir != nil && k.dir.emptyLeaf || k.dir == nil && k.leaf.Mode == store.ModeDir
 		}
+		if !t.keepsFormats(p, dst) {
+			if _, err := t.convert(below, p, dst); err != nil {
+				return err
+			}
+		}
 		dirs[len(dirs)-1].kids[path.Base(dst)] = &snapKid{dir: below}
 		touch(dirs)
 		return nil
 	}, nil
+}
+
+// convert names every leaf below d, which holds what origin held and is being
+// placed at dst, in the object format of its new path. Leaves keep reading
+// from their origin path; it reports whether anything changed.
+func (t *snapTree) convert(d *snapDir, origin, dst string) (bool, error) {
+	if err := t.load(d); err != nil {
+		return false, err
+	}
+	changed := false
+	for name, k := range d.kids {
+		child := origin + "/" + name
+		target := dst + "/" + name
+		if k.dir == nil {
+			native, err := t.native(target, k.leaf, func() ([]byte, error) { return t.base.view.Blob(child, k.leaf.ID) })
+			if err != nil {
+				return false, err
+			}
+			if native != k.leaf {
+				k.leaf = native
+				changed = true
+			}
+			continue
+		}
+		sub, err := t.convert(k.dir, child, target)
+		if err != nil {
+			return false, err
+		}
+		if sub {
+			changed = true
+		}
+	}
+	if changed {
+		d.changed = true
+	}
+	return changed, nil
 }
 
 // frozen copies d: unchanged directories are shared by their stored tree,
@@ -813,8 +932,9 @@ func (t *snapTree) dropUnder(p string) error {
 
 // write ends the fold: created directories without leaves become
 // empty-directory leaves, empty-directory leaves holding leaves become plain
-// directories, and the changed directories are stored bottom-up. It returns the
-// root, which the caller registers through w.
+// directories, and the changed directories are stored bottom-up, the root last
+// even when it holds nothing. It returns the root, which the caller registers
+// through w.
 func (t *snapTree) write(w *store.TreeWriter) (store.OID, error) {
 	for d := range t.dirs.all() {
 		dirs, k, err := t.find(d, true)
@@ -823,24 +943,21 @@ func (t *snapTree) write(w *store.TreeWriter) (store.OID, error) {
 		}
 		switch {
 		case k == nil:
-			dirs[len(dirs)-1].kids[path.Base(d)] = &snapKid{leaf: store.File{Mode: store.ModeDir, ID: store.EmptyTree}}
+			dirs[len(dirs)-1].kids[path.Base(d)] = &snapKid{leaf: store.File{Mode: store.ModeDir, ID: t.base.view.Format(d + "/").EmptyTree()}}
 			touch(dirs)
 		case k.dir != nil && !k.dir.emptyLeaf && !k.dir.holds():
 			k.dir.emptyLeaf, k.dir.changed = true, true
 			touch(dirs)
 		}
 	}
-	id, ok, err := t.writeDir(w, t.root)
-	if err != nil || ok {
-		return id, err
-	}
-	return w.Put(nil)
+	id, _, err := t.writeDir(w, t.root, "")
+	return id, err
 }
 
 // holds reports whether any leaf lies below d.
 func (d *snapDir) holds() bool {
 	if d.kids == nil {
-		return d.id != store.EmptyTree // a stored subtree other than the empty tree has leaves
+		return !d.id.IsEmptyTree()
 	}
 	for _, k := range d.kids {
 		if k.dir == nil || k.dir.emptyLeaf || k.dir.holds() {
@@ -850,11 +967,12 @@ func (d *snapDir) holds() bool {
 	return false
 }
 
-// writeDir stores d if changed and returns its id; ok is false when d holds
-// no leaf, so its parent lists it only if it is itself an empty-directory leaf.
-func (t *snapTree) writeDir(w *store.TreeWriter, d *snapDir) (id store.OID, ok bool, err error) {
+// writeDir stores d if changed and returns its id; ok is false when d is not
+// the root and holds no leaf, so its parent lists it only if it is itself an
+// empty-directory leaf.
+func (t *snapTree) writeDir(w *store.TreeWriter, d *snapDir, prefix string) (id store.OID, ok bool, err error) {
 	if !d.changed {
-		return d.id, d.id != store.EmptyTree, nil
+		return d.id, !d.id.IsEmptyTree(), nil
 	}
 	entries := make([]store.Entry, 0, len(d.kids))
 	for name, k := range d.kids {
@@ -862,21 +980,22 @@ func (t *snapTree) writeDir(w *store.TreeWriter, d *snapDir) (id store.OID, ok b
 			entries = append(entries, store.Entry{Name: name, Mode: k.leaf.Mode, ID: k.leaf.ID})
 			continue
 		}
-		sub, ok, err := t.writeDir(w, k.dir)
+		child := prefix + name + "/"
+		sub, ok, err := t.writeDir(w, k.dir, child)
 		if err != nil {
 			return "", false, err
 		}
 		if !ok && k.dir.emptyLeaf {
-			sub, ok = store.EmptyTree, true
+			sub, ok = t.base.view.Format(child).EmptyTree(), true
 		}
 		if ok {
 			entries = append(entries, store.Entry{Name: name, Mode: store.ModeDir, ID: sub})
 		}
 	}
-	if len(entries) == 0 {
+	if len(entries) == 0 && prefix != "" {
 		return "", false, nil
 	}
-	id, err = w.PutLike(entries, d.id)
+	id, err = w.PutIn(t.base.view.Format(prefix), entries, d.id)
 	return id, err == nil, err
 }
 

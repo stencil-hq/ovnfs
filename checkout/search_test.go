@@ -261,7 +261,7 @@ func TestSearchRemoteCheckoutScansAtTheSource(t *testing.T) {
 		t.Fatalf("remote glob: %+v, %v", globbed, err)
 	}
 	for p, data := range files {
-		fetched := l.reg.Store().Has(store.HashBytes("blob", []byte(data)))
+		fetched := l.reg.Store().Has(store.SHA256.HashBytes("blob", []byte(data)))
 		if fetched != strings.HasSuffix(p, ".gitignore") {
 			t.Errorf("%s fetched = %v; searches fetch only ignore files", p, fetched)
 		}

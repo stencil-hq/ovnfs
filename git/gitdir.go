@@ -1,7 +1,6 @@
 package git
 
 import (
-	"crypto/sha1"
 	"errors"
 	"io/fs"
 	"os"
@@ -121,7 +120,7 @@ func (r *Repo) MakeGitdir(gitdir, objects, index string) error {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := emptyIndex(filepath.Join(gitdir, "index")); err != nil {
+		if err := r.emptyIndex(filepath.Join(gitdir, "index")); err != nil {
 			return err
 		}
 	}
@@ -414,10 +413,11 @@ func Gitfile(gitdir string) ([]byte, error) {
 }
 
 // emptyIndex writes a valid empty version-two index for an unborn repository.
-func emptyIndex(name string) error {
+func (r *Repo) emptyIndex(name string) error {
 	const header = "DIRC\x00\x00\x00\x02\x00\x00\x00\x00"
-	checksum := sha1.Sum([]byte(header))
-	return os.WriteFile(name, append([]byte(header), checksum[:]...), 0o600)
+	h := r.repo.Format.New()
+	h.Write([]byte(header))
+	return os.WriteFile(name, h.Sum([]byte(header)), 0o600)
 }
 
 // copyFiles copies the files and symlinks below directory src to the new directory

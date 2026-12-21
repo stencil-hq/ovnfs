@@ -31,15 +31,15 @@ const (
 // init.defaultBranch, default "master"), a config whose core settings come
 // from the same filesystem probes git makes (core.filemode, core.symlinks,
 // core.ignorecase, core.precomposeunicode on macOS), objects/{info,pack},
-// refs/{heads,tags}, description and info/exclude. The object format follows
-// GIT_DEFAULT_HASH or init.defaultObjectFormat. The ref storage format is
+// refs/{heads,tags}, description and info/exclude. The object format comes
+// from the commit being mirrored, not Git's defaults. The ref storage format is
 // always files: the repository is ovnfs's private mirror, whose ref format
 // nobody else sees, so the default ref format settings
 // (GIT_DEFAULT_REF_STORAGE_FORMAT, GIT_DEFAULT_REF_FORMAT,
 // init.defaultRefStorageFormat, init.defaultRefFormat) are ignored rather
 // than letting a reftable preference make the mirror fail. init.templateDir
 // and sample hooks are ignored too.
-func InitBare(dir string) (*Repository, error) {
+func InitBare(dir string, format object.Format) (*Repository, error) {
 	if _, err := os.Lstat(filepath.Join(dir, "HEAD")); err == nil {
 		return Open(dir)
 	}
@@ -53,10 +53,6 @@ func InitBare(dir string) (*Repository, error) {
 	}
 	if err := refs.CheckBranchName(branch); err != nil {
 		return nil, fmt.Errorf("repo: invalid initial branch name %q: %w", branch, err)
-	}
-	format, err := initFormat(cfg)
-	if err != nil {
-		return nil, err
 	}
 	symlinks, err := symlinksEnabled(cfg)
 	if err != nil {
@@ -108,20 +104,6 @@ func symlinksEnabled(cfg *config.Config) (bool, error) {
 		return v, nil
 	}
 	return strings.Contains(os.Getenv("MSYS"), "winsymlinks:nativestrict"), nil
-}
-
-// initFormat picks the object format: GIT_DEFAULT_HASH, else
-// init.defaultObjectFormat, else SHA-1.
-func initFormat(cfg *config.Config) (object.Format, error) {
-	name, ok := os.LookupEnv("GIT_DEFAULT_HASH")
-	if !ok {
-		name, _ = cfg.Get("init.defaultObjectFormat")
-	}
-	f, err := object.ParseFormat(name)
-	if err != nil {
-		return 0, fmt.Errorf("repo: %w", err)
-	}
-	return f, nil
 }
 
 // coreProbes are the core settings git derives from the filesystem.

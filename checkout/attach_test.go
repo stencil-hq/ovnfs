@@ -16,6 +16,7 @@ import (
 
 	"github.com/stencil-hq/ovnfs/api"
 	"github.com/stencil-hq/ovnfs/base"
+	"github.com/stencil-hq/ovnfs/git"
 	"github.com/stencil-hq/ovnfs/internal/search/grep"
 	"github.com/stencil-hq/ovnfs/overlay"
 	"github.com/stencil-hq/ovnfs/peer"
@@ -42,7 +43,7 @@ func offerFixture(t *testing.T, src, dst *fixture, name string) (peer.Offer, api
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := dst.reg.store.PutBytes(data); err != nil {
+		if _, err := dst.reg.store.For(e.ID.Format()).PutBytes(data); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -127,6 +128,65 @@ func TestReattachKeepsCacheAndHandles(t *testing.T) {
 				t.Fatalf("source after reopen = %q", got)
 			}
 		})
+	}
+}
+
+// TestAttachKeepsMixedFormatMovesAcrossReattach checks a remote checkout
+// attached with a directory moved across SHA-256 and SHA-1 boundaries keeps
+// those formats across snapshot, restart, reattach and local edits.
+func TestAttachKeepsMixedFormatMovesAcrossReattach(t *testing.T) {
+	ctx := context.Background()
+	src, dst := newFixture(t), newFixture(t)
+	src.newCheckout(mixedFormatFolder(t), "app")
+	renameCheckout(t, src, "app", "move", "nested/moved")
+	renameCheckout(t, src, "app", "nested/swap", "swapped")
+	contents := map[string]string{
+		"outer.txt":              "outer\n",
+		"nested/inner.txt":       "inner\n",
+		"nested/moved/a.txt":     "a\n",
+		"nested/moved/sub/b.txt": "b\n",
+		"swapped/x.txt":          "x\n",
+	}
+	checkAttached := func(name string, want map[string]string) {
+		t.Helper()
+		reply, err := dst.reg.Snap(ctx, api.SnapArgs{Checkout: name, Wait: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkMixedTree(t, dst, store.OID(reply.Snapshot.Tree), want, []string{"nested/moved/empty"})
+	}
+	_, first := offerFixture(t, src, dst, "app")
+	checkAttached(first.Name, contents)
+	if got := dst.read(first.Name, "nested/moved/a.txt"); got != "a\n" {
+		t.Fatalf("attached nested file = %q", got)
+	}
+	if got := dst.read(first.Name, "swapped/x.txt"); got != "x\n" {
+		t.Fatalf("attached moved file = %q", got)
+	}
+
+	dst.reopen()
+	checkAttached(first.Name, contents)
+	src.put("app", "nested/moved/a.txt", "source edited sha1\n")
+	src.put("app", "swapped/x.txt", "source edited sha256\n")
+	_, second := offerFixture(t, src, dst, "app")
+	if second.Name != first.Name || second.Path != first.Path {
+		t.Fatalf("reattach moved the lane: %+v -> %+v", first, second)
+	}
+	contents["nested/moved/a.txt"] = "source edited sha1\n"
+	contents["swapped/x.txt"] = "source edited sha256\n"
+	checkAttached(second.Name, contents)
+	if got := dst.read(second.Name, "nested/moved/a.txt"); got != "source edited sha1\n" {
+		t.Fatalf("reattached nested file = %q", got)
+	}
+
+	dst.put(second.Name, "nested/moved/sub/b.txt", "remote sha1\n")
+	dst.put(second.Name, "swapped/x.txt", "remote sha256\n")
+	contents["nested/moved/sub/b.txt"] = "remote sha1\n"
+	contents["swapped/x.txt"] = "remote sha256\n"
+	dst.reopen()
+	checkAttached(second.Name, contents)
+	if got := dst.read(second.Name, "swapped/x.txt"); got != "remote sha256\n" {
+		t.Fatalf("attached local edit after reopen = %q", got)
 	}
 }
 
@@ -514,7 +574,7 @@ func TestMissingIsAllTheLinkServes(t *testing.T) {
 
 // pushedRepo makes a repository folder whose commit is on a bare upstream, then
 // edits one tracked file and adds an untracked one. It returns the folder and the upstream.
-func pushedRepo(t *testing.T) (dir, upstream string) {
+func pushedRepo(t *testing.T, format string) (dir, upstream string) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
@@ -522,17 +582,43 @@ func pushedRepo(t *testing.T) (dir, upstream string) {
 	isolateGit(t)
 	t.Setenv("HOME", t.TempDir())
 	dir = folder(t, map[string]string{"a/one.txt": "one", "a/two.txt": "two", "a/changed.txt": "before", "b/three.txt": "three"})
-	gitRun(t, dir, "init", "-q", "-b", "main")
+	gitRun(t, dir, "init", "-q", "-b", "main", "--object-format="+format)
 	gitRun(t, dir, "add", "--all")
 	gitRun(t, dir, "commit", "-qm", "init")
 	upstream = t.TempDir()
-	gitRun(t, upstream, "init", "-q", "--bare", "-b", "main")
+	gitRun(t, upstream, "init", "-q", "--bare", "-b", "main", "--object-format="+format)
 	gitRun(t, dir, "remote", "add", "origin", upstream)
 	gitRun(t, dir, "push", "-q", "-u", "origin", "main")
 	write(t, filepath.Join(dir, "a/changed.txt"), "after")
 	write(t, filepath.Join(dir, "a/new.txt"), "untracked")
 	time.Sleep(10 * time.Millisecond)
 	return dir, upstream
+}
+
+func TestMirrorKeepsBothObjectFormats(t *testing.T) {
+	m := newFixture(t).reg.mirror
+	formats := []string{"sha1", "sha256"}
+	for _, format := range formats {
+		dir, upstream := pushedRepo(t, format)
+		write(t, filepath.Join(dir, "format"), format)
+		gitRun(t, dir, "add", "format")
+		gitRun(t, dir, "commit", "-qm", "record format")
+		gitRun(t, dir, "push", "-q", "origin", "main")
+		head := gitRun(t, dir, "rev-parse", "HEAD")
+		if err := m.load(git.Origin{URL: upstream, Commit: head}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, format := range formats {
+		f := store.SHA1
+		if format == "sha256" {
+			f = store.SHA256
+		}
+		data, err := m.Blob(f.HashBytes("blob", []byte(format)))
+		if err != nil || string(data) != format {
+			t.Fatalf("%s mirror blob = %q, %v", format, data, err)
+		}
+	}
 }
 
 // offeredID is the blob id the offer names for p.
@@ -551,7 +637,15 @@ func offeredID(t *testing.T, o peer.Offer, p string) store.OID {
 // from the folder's upstream, so committed files never cross the link (and stay
 // readable with the link down), while edited and untracked files still do.
 func TestAttachReadsCommittedContentFromOrigin(t *testing.T) {
-	dir, _ := pushedRepo(t)
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			testAttachReadsCommittedContentFromOrigin(t, format)
+		})
+	}
+}
+
+func testAttachReadsCommittedContentFromOrigin(t *testing.T, format string) {
+	dir, _ := pushedRepo(t, format)
 	src := newFixture(t)
 	src.newCheckout(dir, "app")
 	l := attachOverPipe(t, src, "app")
@@ -589,7 +683,7 @@ func TestAttachReadsCommittedContentFromOrigin(t *testing.T) {
 // TestAttachWithoutReachableOrigin reads everything over the link when this
 // machine cannot fetch the upstream.
 func TestAttachWithoutReachableOrigin(t *testing.T) {
-	dir, upstream := pushedRepo(t)
+	dir, upstream := pushedRepo(t, "sha1")
 	src := newFixture(t)
 	src.newCheckout(dir, "app")
 	if err := os.RemoveAll(upstream); err != nil {

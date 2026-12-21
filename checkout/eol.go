@@ -3,9 +3,6 @@ package checkout
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
-	"strconv"
 
 	"github.com/stencil-hq/ovnfs/base"
 	"github.com/stencil-hq/ovnfs/git"
@@ -116,6 +113,7 @@ func (s textStats) binary() bool {
 type eolConverter struct {
 	ctx     context.Context
 	repo    *git.Repo
+	format  store.Format // the repository's object format, as git names its blobs
 	actions map[string]eolAction
 	index   map[string]string // the captured index's blob ids, read on first need
 	indexAt string            // the captured index file
@@ -140,7 +138,11 @@ func newEOLConverter(ctx context.Context, view *base.Base, paths []string) (*eol
 	if err != nil {
 		return nil, err
 	}
-	c := &eolConverter{ctx: ctx, repo: repo, actions: make(map[string]eolAction, len(paths))}
+	format := store.SHA1
+	if repo.UsesSHA256() {
+		format = store.SHA256
+	}
+	c := &eolConverter{ctx: ctx, repo: repo, format: format, actions: make(map[string]eolAction, len(paths))}
 	for _, rr := range view.Repos() {
 		if rr.Path == "" {
 			c.indexAt = rr.Index
@@ -171,37 +173,52 @@ func (c *eolConverter) Close() {
 	}
 }
 
-// blob returns data as git would store it at p, and its git blob id; f describes
-// data in the checkout. A side that git stores unchanged keeps f.
+// blob returns data as git would store it at p, and its git blob id in the
+// repository's object format, as git's patch index lines name it; f describes
+// data in the checkout.
 func (c *eolConverter) blob(p string, f store.File, data []byte) (store.File, []byte, error) {
 	if c == nil || f.ID == "" || f.Mode == store.ModeSymlink {
 		return f, data, nil
 	}
+	converted, err := c.clean(p, data)
+	if err != nil {
+		return f, nil, err
+	}
+	if converted != nil {
+		data = converted
+	}
+	if converted != nil || f.ID.Format() != c.format {
+		f.ID = c.format.HashBytes("blob", data)
+	}
+	return f, data, nil
+}
+
+// clean returns data as git stores it at p, or nil when it stores it unchanged.
+func (c *eolConverter) clean(p string, data []byte) ([]byte, error) {
 	switch c.actions[p] {
 	case eolKeep:
-		return f, data, nil
+		return nil, nil
 	case eolText:
 		if bytes.IndexByte(data, '\r') < 0 {
-			return f, data, nil
+			return nil, nil
 		}
-		data = stripCRLF(data)
+		return stripCRLF(data), nil
 	case eolAuto:
 		s := statsOf(data)
 		if s.crlf == 0 || s.binary() {
-			return f, data, nil
+			return nil, nil
 		}
 		crlf, err := c.indexHasCRLF(p)
 		if err != nil {
-			return f, nil, err
+			return nil, err
 		}
 		if crlf {
-			return f, data, nil
+			return nil, nil
 		}
 		// A text guess admits no lone CR, so every CR goes.
-		data = bytes.ReplaceAll(data, []byte{'\r'}, nil)
+		return bytes.ReplaceAll(data, []byte{'\r'}, nil), nil
 	}
-	f.ID = blobID(data)
-	return f, data, nil
+	return nil, nil
 }
 
 // indexHasCRLF reports whether the captured index's blob at p is text holding a
@@ -252,12 +269,4 @@ func stripCRLF(data []byte) []byte {
 		out = append(out, b)
 	}
 	return out
-}
-
-// blobID is the git object id of a blob holding data.
-func blobID(data []byte) store.OID {
-	h := sha1.New()
-	h.Write([]byte("blob " + strconv.Itoa(len(data)) + "\x00"))
-	h.Write(data)
-	return store.OID(hex.EncodeToString(h.Sum(nil)))
 }

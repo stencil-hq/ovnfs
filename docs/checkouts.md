@@ -135,13 +135,15 @@ A folder whose root is a [jj](https://jj-vcs.github.io/jj/) workspace,
 colocated with git or not, gives each checkout a jj workspace of that
 repository named after the checkout: the repository and its operation log are
 shared, the working copy is the checkout's own. Its working-copy commit starts
-on the parents of the folder workspace's `@`, as `jj workspace add` does, so
+on the parents of the folder workspace's `@`, even if jj would otherwise
+choose an earlier immutable ancestor. With a clean folder,
 `jj st` in a fresh checkout shows no changes and `jj log` shows every
 checkout's `@` as `NAME@`. When the repository already has a workspace of that
 name, the checkout's is `NAME-2`, or the next free number; `new` and `fork`
 print it as `jj: NAME`.
 
-ovnfs runs `jj workspace add --no-colocate` from `jj` on PATH in an empty
+ovnfs runs `jj workspace add --no-colocate --revision 'parents(@)'` with
+the `jj` on PATH in an empty
 directory, `STATE/jj/NAME`, which jj records as the workspace's path (`jj
 workspace list` shows it), and moves its `.jj` to the checkout's root; the
 checkout's `.git` stays its private git directory, which jj neither reads nor

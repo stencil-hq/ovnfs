@@ -16,7 +16,7 @@ import (
 // deletion and an addition.
 //
 // With full set the patch is the one git diff --binary writes, which git
-// apply takes whole: a and b carry git blob ids for the index lines, and
+// apply takes whole: index lines use the repository's object format, and
 // binary content travels as base85 literals. Without it no blob id is
 // written and a binary file is only named, as git diff does, so git apply
 // refuses that file instead of skipping it.
@@ -27,16 +27,11 @@ func gitPatch(w *strings.Builder, p string, a, b store.File, old, cur []byte, fu
 		return added, deleted, binary || gone
 	}
 	fmt.Fprintf(w, "diff --git %s %s\n", quotePath("a/"+p), quotePath("b/"+p))
-	oldID, newID := zeroOID, zeroOID
-	if a.ID != "" {
-		oldID = string(a.ID)
-	}
-	if b.ID != "" {
-		newID = string(b.ID)
-	}
 	index := func(mode string) {
 		if full {
-			fmt.Fprintf(w, "index %s..%s%s\n", oldID, newID, mode)
+			oldID, newID := string(a.ID), string(b.ID)
+			width := max(len(oldID), len(newID))
+			fmt.Fprintf(w, "index %0*s..%0*s%s\n", width, oldID, width, newID, mode)
 		}
 	}
 	labelA, labelB := quotePath("a/"+p), quotePath("b/"+p)
@@ -71,9 +66,6 @@ func gitPatch(w *strings.Builder, p string, a, b store.File, old, cur []byte, fu
 	added, deleted = unifiedHunks(w, labelA, labelB, old, cur)
 	return added, deleted, false
 }
-
-// zeroOID stands for an absent side in an index line.
-const zeroOID = "0000000000000000000000000000000000000000"
 
 // unifiedHunks appends the ---/+++ header and hunks turning old into cur, nothing
 // when they are equal, and returns the lines they add and delete.

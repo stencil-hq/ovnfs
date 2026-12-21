@@ -59,7 +59,7 @@ func Repo(root string) (string, error) {
 // name or, when the repository already has a workspace of that name, the first
 // free of name-2, name-3 and so on, and returns the name used. jj writes it to
 // the empty directory dir, its working-copy commit on the parents of the
-// working-copy commit of root's workspace, as `jj workspace add` does, and
+// working-copy commit of root's workspace, and
 // without a Git worktree: a checkout has a git directory of its own. The .jj
 // left in dir names the repository by absolute path, so it works wherever it
 // moves, and git ignores it, as in a workspace colocated with git. A failed
@@ -78,7 +78,8 @@ func Add(ctx context.Context, root, name, dir string) (string, error) {
 	for n := 2; slices.Contains(names, chosen); n++ {
 		chosen = name + "-" + strconv.Itoa(n)
 	}
-	_, err = run(ctx, program, root, "--repository", root, "workspace", "add", "--no-colocate", "--name", chosen, dir)
+	// JJ may default to immutable ancestors, making local commits appear as edits.
+	_, err = run(ctx, program, root, "--repository", root, "workspace", "add", "--no-colocate", "--revision", "parents(@)", "--name", chosen, dir)
 	link := filepath.Join(dir, Dir, "repo")
 	var target []byte
 	if err == nil {

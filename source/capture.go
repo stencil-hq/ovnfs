@@ -61,6 +61,10 @@ type Result struct {
 	Stats    api.Capture            `json:"-"`
 	Warnings []string               `json:"-"`
 	BlobRepo map[string]string      `json:"blob_repo,omitempty"` // taken file -> root-relative object repository
+	// Formats maps the root of each nested repository to its object format,
+	// the boundaries at which snapshot trees change stores (set for a remote
+	// capture's offer).
+	Formats map[string]store.Format `json:"formats,omitempty"`
 	// LFS holds the files from git whose blob is a Git LFS pointer the view
 	// serves as the object it names, as git's checkout writes it; their Info
 	// has the object's size.
@@ -97,6 +101,12 @@ func Resolve(dir string) (string, error) {
 func Capture(ctx context.Context, o Options) (Result, error) {
 	start := time.Now()
 	w := &walker{o: o, res: Result{Root: o.Root, Files: map[string]store.File{}, Info: map[string]Info{}, Roots: map[string]rules.Class{}}, cacheOut: map[string]statEntry{}, cacheReady: make(chan struct{}), verifiers: map[string]*verifier{}, identity: newReuseHash()}
+	w.format = store.SHA256
+	if o.Store != nil {
+		w.format = o.Store.Format
+	} else if o.CacheTrees != nil {
+		w.format = o.CacheTrees.Format
+	}
 	var epoch string
 	if o.Store != nil {
 		// No object is removed until Build has made the tree's objects safe from Sweep,
@@ -125,6 +135,10 @@ func Capture(ctx context.Context, o Options) (Result, error) {
 	}
 	w.domains = domains
 	w.res.Domains = domains
+	w.format = repoFormat(domains.Repo(""), w.format)
+	if o.Store != nil && o.Store.For(w.format) == nil {
+		return Result{}, fmt.Errorf("no store for repository at %s", o.Root)
+	}
 	if info, err := os.Lstat(o.Root); err == nil {
 		w.identity.stat("", rules.Source, info, fileKey{})
 	} else {
@@ -144,7 +158,7 @@ func Capture(ctx context.Context, o Options) (Result, error) {
 		return Result{}, walkErr
 	}
 	if o.Store != nil {
-		if w.res.Tree, err = o.Store.Build(w.res.Files); err != nil {
+		if w.res.Tree, err = o.Store.For(w.format).BuildCaptures(w.res.Files, domains.Formats()); err != nil {
 			return Result{}, err
 		}
 		if o.Cache != "" {
@@ -186,6 +200,7 @@ func Capture(ctx context.Context, o Options) (Result, error) {
 
 // walker carries one capture's state; maps are guarded by mu once hashing starts.
 type walker struct {
+	format      store.Format
 	o           Options
 	domains     *Domains
 	mu          sync.Mutex
@@ -368,7 +383,7 @@ func (w *walker) dir(ctx context.Context, rel string) (bool, error) {
 				continue
 			}
 			if !has {
-				w.leaf(p, store.File{Mode: store.ModeDir, ID: store.EmptyTree})
+				w.leaf(p, store.File{Mode: store.ModeDir, ID: repoFormat(w.domains.RepoOf(p+"/"), w.format).EmptyTree()})
 			}
 		case mode == store.ModeSymlink:
 			if err := w.symlink(p, info, key); err != nil {
@@ -392,6 +407,9 @@ func (w *walker) nested(ctx context.Context, p string) error {
 	}
 	if repo.Top != w.abs(p) {
 		return nil
+	}
+	if w.o.Store != nil && w.o.Store.For(repoFormat(repo, w.format)) == nil {
+		return fmt.Errorf("no store for nested repository at %s", p)
 	}
 	r, err := w.copyRepo(ctx, repo, p)
 	if err != nil {
@@ -426,13 +444,14 @@ func (w *walker) symlink(p string, info os.FileInfo, key fileKey) error {
 	}
 	// Snapshots are git trees: link targets use '/' whatever the host's separator.
 	target = filepath.ToSlash(target)
+	format := repoFormat(w.domains.RepoOf(p), w.format)
 	var id store.OID
 	if w.o.Store != nil {
-		if id, err = w.o.Store.PutBytes([]byte(target)); err != nil {
+		if id, err = w.o.Store.For(format).PutBytes([]byte(target)); err != nil {
 			return err
 		}
 	} else {
-		id = store.HashBytes("blob", []byte(target))
+		id = format.HashBytes("blob", []byte(target))
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -489,7 +508,7 @@ func (w *walker) resolve(ctx context.Context, j hashJob) {
 	dom := w.domains.For(j.p)
 	rel := dom.rel(j.p)
 	entry, tracked := dom.indexed(rel)
-	if e, ok := w.cacheIn[j.p]; ok && e.matches(j.info, j.key, j.mode) {
+	if e, ok := w.cacheIn[j.p]; ok && e.OID.Format() == repoFormat(dom.repo, w.format) && e.matches(j.info, j.key, j.mode) {
 		indexed := tracked && entry.OID == string(e.OID)
 		if indexed || w.o.Store == nil || w.cacheStored || w.o.Store.Has(e.OID) {
 			w.mu.Lock()
@@ -534,10 +553,11 @@ func (w *walker) hash(j hashJob) {
 		size int64
 		err  error
 	)
+	format := repoFormat(w.domains.RepoOf(j.p), w.format)
 	if w.o.Store != nil {
-		id, size, err = w.o.Store.PutFile(w.abs(j.p))
+		id, size, err = w.o.Store.For(format).PutFile(w.abs(j.p))
 	} else {
-		id, size, err = store.HashFile(w.abs(j.p))
+		id, size, err = format.HashFile(w.abs(j.p))
 	}
 	if err != nil {
 		w.warn(fmt.Sprintf("%s: %v", j.p, err))

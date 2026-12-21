@@ -112,7 +112,7 @@ func Open(c Config) (*Registry, error) {
 	if err = restoreStacks(&d); err != nil {
 		return nil, coded(err)
 	}
-	st, err := store.Open(filepath.Join(c.State, "store"), c.BlobCache)
+	st, err := store.OpenPair(filepath.Join(c.State, "store"), c.BlobCache)
 	if err != nil {
 		return nil, coded(err)
 	}
@@ -1185,12 +1185,28 @@ func storeLayer(st *store.Store, l *overlay.Layer, ids map[string]string) error 
 	}
 	var tree store.OID
 	if len(ids) != 0 {
-		entries := make([]store.Entry, 0, len(ids))
+		var groups [2][]store.Entry
 		seen := make(map[string]bool, len(ids))
 		for _, id := range ids {
 			if !seen[id] {
 				seen[id] = true
-				entries = append(entries, store.Entry{Name: id, Mode: store.ModeFile, ID: store.OID(id)})
+				oid := store.OID(id)
+				format := oid.Format()
+				groups[format] = append(groups[format], store.Entry{Name: id, Mode: store.ModeFile, ID: oid})
+			}
+		}
+		entries := groups[store.SHA1]
+		if len(entries) == 0 {
+			st = st.For(store.SHA256)
+			entries = groups[store.SHA256]
+		} else {
+			st = st.For(store.SHA1)
+			if len(groups[store.SHA256]) != 0 {
+				child, err := st.For(store.SHA256).PutTree(groups[store.SHA256])
+				if err != nil {
+					return err
+				}
+				entries = append(entries, store.Entry{Name: "sha256", Mode: store.ModeDir, ID: child})
 			}
 		}
 		var err error

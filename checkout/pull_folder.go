@@ -126,7 +126,7 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 		}
 		// The capture named the path; the file read now is what merges. A
 		// directory there means the file itself is gone.
-		theirs, incoming, err := folderLeaf(filepath.Join(root, filepath.FromSlash(c.Path)))
+		theirs, incoming, err := folderLeaf(filepath.Join(root, filepath.FromSlash(c.Path)), h.base.view.Format(c.Path))
 		if err != nil {
 			return fail(err)
 		}
@@ -153,7 +153,7 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 			}
 			// Kept as the path's base for when the folder has moved on from it.
 			if theirs.ID != "" && !r.store.Has(theirs.ID) {
-				if _, err := r.store.PutBytes(incoming); err != nil {
+				if _, err := r.store.For(theirs.ID.Format()).PutBytes(incoming); err != nil {
 					return fail(err)
 				}
 			}
@@ -162,7 +162,7 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 		bases.afterPull(c.Path, theirs, o)
 	}
 	err = reportPending(&reply.ApplyReply, bases.markedHere, seen, func(p string) (bool, error) {
-		ours, current, _, err := overlayLeaf(h.fs, p)
+		ours, current, _, err := overlayLeaf(h.fs, p, h.base.view.Format(p))
 		return regular(ours) && hasMarkers(current), err
 	})
 	if err != nil {
@@ -173,7 +173,7 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 
 // folderLeaf reads a folder path as a tree leaf with its content; a path that
 // is absent, or a directory, is the zero leaf.
-func folderLeaf(name string) (store.File, []byte, error) {
+func folderLeaf(name string, format store.Format) (store.File, []byte, error) {
 	info, err := hostfile.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) || err == nil && info.IsDir() {
 		return store.File{}, nil, nil
@@ -195,7 +195,7 @@ func folderLeaf(name string) (store.File, []byte, error) {
 	} else if data, err = os.ReadFile(name); err != nil {
 		return store.File{}, nil, err
 	}
-	return store.File{Mode: mode, ID: store.HashBytes("blob", data)}, data, nil
+	return store.File{Mode: mode, ID: format.HashBytes("blob", data)}, data, nil
 }
 
 // shellQuote spells a path for a POSIX shell command line shown to the user.

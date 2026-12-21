@@ -149,7 +149,7 @@ func (r *Registry) Offer(ctx context.Context, name, remoteName string) (peer.Off
 		remoteName = name
 	}
 	offer := peer.Offer{Node: r.node, Source: host + ":" + meta.Dir, Name: remoteName, Tree: store.OID(snap.Snapshot.Tree), Lock: h.base.lock, Files: entries, Roots: view.Roots(), Created: snap.Snapshot.Created,
-		Origins: offerOrigins(ctx, h.base.view.Domains())}
+		Formats: meta.Formats, Origins: offerOrigins(ctx, h.base.view.Domains())}
 	return offer, baseBlobs{h.base.view}, snap.Snapshot, nil
 }
 
@@ -205,7 +205,7 @@ func (r *Registry) AttachRemote(ctx context.Context, o peer.Offer) (api.Checkout
 			info[e.Path] = source.Info{Mtime: time.Unix(0, e.Mtime), Size: e.Size}
 		}
 	}
-	tree, err := r.store.Build(files)
+	tree, err := r.store.For(o.Tree.Format()).BuildCaptures(files, o.Formats)
 	if err != nil {
 		return api.Checkout{}, failure("invalid", "offer from %s: %v", o.Source, err)
 	}
@@ -252,7 +252,7 @@ func (r *Registry) AttachRemote(ctx context.Context, o peer.Offer) (api.Checkout
 			return api.Checkout{}, coded(err)
 		}
 		if clean {
-			reply, err := r.reattachLocked(ctx, h, o, source.Result{Tree: tree, Files: files, Info: info, Roots: o.Roots})
+			reply, err := r.reattachLocked(ctx, h, o, source.Result{Tree: tree, Files: files, Info: info, Roots: o.Roots, Formats: o.Formats})
 			h.freeze.Unlock()
 			r.mu.Unlock()
 			if err == nil {
@@ -293,7 +293,7 @@ func (r *Registry) AttachRemote(ctx context.Context, o peer.Offer) (api.Checkout
 	r.mu.Unlock()
 	remote := base.Remote{Node: o.Node, Source: o.Source, Origins: o.Origins}
 	config := r.remoteConfig(id, &remote)
-	view, err := base.CreateRemote(config, source.Result{Tree: tree, Files: files, Info: info, Roots: o.Roots}, remote)
+	view, err := base.CreateRemote(config, source.Result{Tree: tree, Files: files, Info: info, Roots: o.Roots, Formats: o.Formats}, remote)
 	if err == nil {
 		if err = writeLock(filepath.Join(config.StateDir, lockFile), o.Lock); err != nil {
 			view.Close()

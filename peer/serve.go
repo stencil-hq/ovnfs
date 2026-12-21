@@ -72,6 +72,7 @@ func ServeRemote(ctx context.Context, conn io.ReadWriteCloser, offer Offer, blob
 
 // server is the source side of one link.
 type server struct {
+	wide   bool
 	conn   io.ReadWriteCloser
 	blobs  Blobs
 	remote *Remote
@@ -93,7 +94,9 @@ type server struct {
 
 // run performs the handshake and then serves requests until the link ends.
 func (sv *server) run(offer Offer, accepted func(Accepted)) error {
-	payload, err := encodeOffer(offer)
+	version := offer.version()
+	sv.wide = version == Version
+	payload, err := encodeOffer(offer, version)
 	if err != nil {
 		return err
 	}
@@ -111,7 +114,7 @@ func (sv *server) run(offer Offer, accepted func(Accepted)) error {
 	if err != nil {
 		return fmt.Errorf("read answer: %w", err)
 	}
-	body, err := checkHello(p, "remote")
+	answered, body, err := checkHello(p, "remote")
 	if err != nil {
 		return err
 	}
@@ -121,6 +124,9 @@ func (sv *server) run(offer Offer, accepted func(Accepted)) error {
 	}
 	if ans.Error != "" {
 		return fmt.Errorf("remote refused the link: %s", ans.Error)
+	}
+	if answered != version {
+		return fmt.Errorf("remote did not accept link protocol version %d", version)
 	}
 	if ans.Accepted == nil {
 		return errors.New("read answer: neither accepted nor refused")
@@ -162,7 +168,7 @@ func (sv *server) read(fr *frameReader) error {
 		}
 		switch typ {
 		case frameRequest:
-			reqs, err := decodeRequests(p)
+			reqs, err := decodeRequests(p, sv.wide)
 			if err != nil {
 				return fmt.Errorf("protocol error: %w", err)
 			}
@@ -303,7 +309,10 @@ func (p *Remote) Pull(ctx context.Context, from store.OID) (Pulled, error) {
 	if !ok {
 		return Pulled{}, fmt.Errorf("pull: malformed base tree id %q", from)
 	}
-	c, err := p.ask(ctx, framePull, raw[:], nil)
+	if !carries(p.sv.wide, from) {
+		return Pulled{}, fmt.Errorf("pull: link protocol version %d cannot carry base tree id %s", legacyVersion, from)
+	}
+	c, err := p.ask(ctx, framePull, raw, nil)
 	if err != nil {
 		return Pulled{}, err
 	}
@@ -469,11 +478,13 @@ func (p *Remote) receive(typ byte, body []byte) error {
 		c.meta, c.ready = nil, true
 		c.result.Data = map[store.OID][]byte{}
 	case frameBlob:
-		if !c.ready || c.blob != "" || len(body) != 28 {
+		// A header holds a 20-byte id, or in version 6 also a 32-byte one.
+		if !c.ready || c.blob != "" || len(body) != 28 && (len(body) != 40 || !p.sv.wide) {
 			return errors.New("protocol error: invalid pull blob header")
 		}
-		c.blob = store.OID(fmt.Sprintf("%x", body[:20]))
-		c.size = binary.BigEndian.Uint64(body[20:])
+		end := len(body) - 8
+		c.blob = store.OID(fmt.Sprintf("%x", body[:end]))
+		c.size = binary.BigEndian.Uint64(body[end:])
 		if c.size > uint64(math.MaxInt) {
 			return errors.New("protocol error: pull blob exceeds addressable memory")
 		}
@@ -501,7 +512,7 @@ func (p *Remote) receive(typ byte, body []byte) error {
 
 // finishBlob verifies a complete pulled blob before exposing its bytes.
 func (c *pending) finishBlob() error {
-	if store.HashBytes("blob", c.data) != c.blob {
+	if c.blob.Format().HashBytes("blob", c.data) != c.blob {
 		return fmt.Errorf("pull blob %s: content hash mismatch", c.blob)
 	}
 	c.result.Data[c.blob] = c.data

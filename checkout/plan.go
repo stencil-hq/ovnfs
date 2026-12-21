@@ -153,15 +153,20 @@ func (r *Registry) Plan(ctx context.Context, args api.PlanArgs) (api.PlanReply, 
 				info, _, _ := offeredInfo(view, p)
 				return info
 			}
-			if from := now.supplier(p); from.layer != nil {
+			from := now.supplier(p)
+			if from.layer != nil {
 				if e, ok := from.layer.Get(from.path); ok && e.Info != nil {
 					return source.Info{Mtime: e.Info.ModTime(), Size: e.Info.Size()}
 				}
 			}
-			if size, err := view.Store().Size(f.ID); err == nil {
+			id := f.ID
+			if from.id != "" {
+				id = from.id
+			}
+			if size, err := view.Store().Size(id); err == nil {
 				return source.Info{Size: size}
 			}
-			info, _, _ := offeredInfo(view, p)
+			info, _, _ := offeredInfo(view, from.path)
 			return info
 		}
 		in.Root, in.Files, in.Info, in.Roots, in.Domains, in.Lock = view.Meta().Dir, now.files, info, view.Roots(), view.Domains(), h.base.lock

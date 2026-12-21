@@ -39,13 +39,16 @@ import (
 //	        u32, child count u32, parent u32. A node's children are
 //	        consecutive, after it, and sorted by name, so a listing is a range
 //	        and a path can also be found one directory at a time.
-//	attrs   attrSize bytes per node, same order: blob id [20]; store mode
+//	attrs   attrSize bytes per node, same order: blob id [oidSize]; store mode
 //	        u32, with the tracking repository (1-based into meta's list, 0:
 //	        untracked) above attrTrackedShift and attrLeaf and attrOID in the
 //	        top bits; blob repository u32
 //	        (1-based into meta's list, 0: none), with attrLFS in the top bit;
 //	        nanoseconds u32, with attrInfo and attrMtime in the
-//	        top bits; seconds i64; size i64; inode u64
+//	        top bits; seconds i64; size i64; inode u64. A captureWide file
+//	        prefixes each record with wideSize bytes: the blob's format byte,
+//	        three padding bytes, then the twelve object name bytes a SHA-256
+//	        id has beyond oidSize, which hold its last oidSize bytes.
 //	table   open-addressed hash table of every node's path (pathHash),
 //	        probed linearly: per slot, node+1 u32 (0: empty) and the hash's
 //	        top 32 bits. An exact lookup costs a hash, a slot and one path
@@ -60,9 +63,12 @@ import (
 const (
 	captureIndexFile = "capture.idx"
 	captureMagic     = "ovnfs-capture-3\n"
+	captureWide      = "ovnfs-capture-4\n"
 	headerSize       = 64
 	nodeSize         = 24
 	attrSize         = 56
+	oidSize          = 20
+	wideSize         = 16 // captureWide's record prefix, see the layout above
 	nameLimit        = 1<<16 - 1
 	sectionLimit     = 1<<32 - 1
 )
@@ -105,6 +111,7 @@ var rootClasses = [...]rules.Class{"", rules.Cache, rules.Local, rules.Hidden}
 // can never fault on it: every method keeps x alive (runtime.KeepAlive) until
 // its last read through the mapping, and returns copies, never slices of it.
 type captureIndex struct {
+	stride  int
 	data    []byte
 	m       *mapping
 	nodes   uint32
@@ -160,7 +167,15 @@ var errCorruptIndex = errors.New("corrupt capture index")
 // parseCaptureIndex checks the header and decodes the meta of a capture index.
 // Node and attr fields are bounds-checked as they are read.
 func parseCaptureIndex(data []byte) (*captureIndex, error) {
-	if len(data) < headerSize || string(data[:len(captureMagic)]) != captureMagic {
+	if len(data) < headerSize {
+		return nil, errCorruptIndex
+	}
+	stride := attrSize
+	switch string(data[:len(captureMagic)]) {
+	case captureMagic:
+	case captureWide:
+		stride += wideSize
+	default:
 		return nil, errCorruptIndex
 	}
 	le := binary.LittleEndian
@@ -170,7 +185,7 @@ func parseCaptureIndex(data []byte) (*captureIndex, error) {
 	metaOff, metaLen := le.Uint64(data[40:]), le.Uint64(data[48:])
 	tableBits := le.Uint32(data[56:])
 	size := uint64(len(data))
-	tableOff := headerSize + uint64(nodes)*(nodeSize+attrSize)
+	tableOff := headerSize + uint64(nodes)*uint64(nodeSize+stride)
 	if nodes == 0 || tableBits > 40 || pathsOff != tableOff+8<<tableBits || pathsOff > size || pathsLen > size-pathsOff ||
 		metaLen > size || metaOff != size-metaLen || metaOff != pathsOff+pathsLen {
 		return nil, errCorruptIndex
@@ -179,7 +194,7 @@ func parseCaptureIndex(data []byte) (*captureIndex, error) {
 	if crc32.ChecksumIEEE(meta) != sum {
 		return nil, errCorruptIndex
 	}
-	x := &captureIndex{data: data, nodes: nodes, table: data[tableOff:pathsOff], mask: 1<<tableBits - 1, paths: data[pathsOff : pathsOff+pathsLen]}
+	x := &captureIndex{stride: stride, data: data, nodes: nodes, table: data[tableOff:pathsOff], mask: 1<<tableBits - 1, paths: data[pathsOff : pathsOff+pathsLen]}
 	d := metaDecoder{buf: meta}
 	x.root, x.tree = d.str(), store.OID(d.str())
 	x.repos = make([]source.Repo, d.count())
@@ -222,7 +237,7 @@ func (x *captureIndex) trackedOf(repo string) source.Tracked {
 // nodeAt and attrAt return the offsets of node n's records in x.data.
 func nodeAt(n uint32) int { return headerSize + int(n)*nodeSize }
 func (x *captureIndex) attrAt(n uint32) int {
-	return headerSize + int(x.nodes)*nodeSize + int(n)*attrSize
+	return headerSize + int(x.nodes)*nodeSize + (int(n)+1)*x.stride - attrSize
 }
 
 func (x *captureIndex) u8(off int) byte {
@@ -400,7 +415,11 @@ func (x *captureIndex) oid(n uint32) store.OID {
 		return ""
 	}
 	at := x.attrAt(n)
-	id := store.OID(hex.EncodeToString(x.data[at : at+20]))
+	start := at
+	if x.stride > attrSize && x.data[at-wideSize] == byte(store.SHA256) {
+		start -= store.SHA256.Size() - oidSize
+	}
+	id := store.OID(hex.EncodeToString(x.data[start : at+oidSize]))
 	runtime.KeepAlive(x)
 	return id
 }
@@ -638,7 +657,19 @@ func (t *captureTree) write(f *os.File, res *source.Result) error {
 	}
 	w := bufio.NewWriterSize(f, 256<<10)
 	le := binary.LittleEndian
-	var rec [attrSize]byte
+	magic, extra := captureMagic, 0
+	if res.Tree.Format() == store.SHA256 {
+		magic, extra = captureWide, wideSize
+	} else {
+		for _, leaf := range res.Files {
+			if leaf.ID.Format() == store.SHA256 {
+				magic, extra = captureWide, wideSize
+				break
+			}
+		}
+	}
+	var record [attrSize + wideSize]byte
+	rec := record[extra : extra+attrSize]
 	var pathsLen uint64
 	for _, i := range t.order {
 		p := t.paths[i]
@@ -681,7 +712,7 @@ func (t *captureTree) write(f *os.File, res *source.Result) error {
 	var originList []string
 	for _, i := range t.order {
 		p := t.paths[i]
-		clear(rec[:])
+		clear(record[:])
 		mode := uint32(t.repo[i]) << attrTrackedShift
 		if leaf, ok := res.Files[p]; ok {
 			mode |= leaf.Mode | attrLeaf
@@ -689,8 +720,15 @@ func (t *captureTree) write(f *os.File, res *source.Result) error {
 				return fmt.Errorf("%q has mode %o", p, leaf.Mode)
 			}
 			if leaf.ID != "" {
-				if _, err := hex.Decode(rec[:20], []byte(leaf.ID)); err != nil || !leaf.ID.Valid() {
+				if !leaf.ID.Valid() {
 					return fmt.Errorf("%q has blob id %q", p, leaf.ID)
+				}
+				if extra != 0 {
+					record[0] = byte(leaf.ID.Format())
+				}
+				end := extra + oidSize
+				if _, err := hex.Decode(record[end-len(leaf.ID)/2:end], []byte(leaf.ID)); err != nil {
+					return err
 				}
 				mode |= attrOID
 			}
@@ -718,7 +756,7 @@ func (t *captureTree) write(f *os.File, res *source.Result) error {
 			le.PutUint64(rec[40:], uint64(info.Size))
 			le.PutUint64(rec[48:], info.Ino)
 		}
-		if _, err := w.Write(rec[:]); err != nil {
+		if _, err := w.Write(record[:extra+attrSize]); err != nil {
 			return err
 		}
 	}
@@ -743,7 +781,7 @@ func (t *captureTree) write(f *os.File, res *source.Result) error {
 			return err
 		}
 	}
-	pathsOff := uint64(headerSize) + uint64(len(t.order))*(nodeSize+attrSize) + 8<<bits
+	pathsOff := uint64(headerSize) + uint64(len(t.order))*uint64(nodeSize+attrSize+extra) + 8<<bits
 	metaOff := pathsOff + pathsLen
 	var meta metaEncoder
 	meta.str(res.Root)
@@ -779,7 +817,7 @@ func (t *captureTree) write(f *os.File, res *source.Result) error {
 		return err
 	}
 	var h [headerSize]byte
-	copy(h[:], captureMagic)
+	copy(h[:], magic)
 	le.PutUint32(h[16:], uint32(len(t.order)))
 	le.PutUint32(h[20:], crc32.ChecksumIEEE(meta.buf))
 	le.PutUint64(h[24:], pathsOff)

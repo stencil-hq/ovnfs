@@ -114,11 +114,20 @@ a crash forgets the writes since.
 | `git/` | private git directories, named like the uppers, with `git_hooks` on each linking `hooks` to the source repo's; a snapshot keeps its checkout's as a store tree (with `git_hooks` on, without a `hooks` symlink), so an unchanged index costs nothing per snapshot |
 | `jj/` | jj workspaces made for checkouts being created, until their `.jj` moves into the checkout's upper |
 | `store/` | git-format objects in append-only `packs/<n>.pack` (a full pack also gets a sorted index, `<n>.idx`, and every eight of those are merged into one `<g>.midx`); large blobs use content-defined chunks, or plain files under `objects/` when reflinks work |
+| `store.sha1/` or `store.sha256/` | objects of the other format, when needed |
 | `sources/` | each source folder's stat cache: which files still match the blob ids of its last capture's tree |
 | `trash/` | trees given up, until they are deleted: the uppers and git directories of removed checkouts, the layers and cache snapshots garbage collection released, and leftovers a start found no checkout, snapshot or base naming (a removal a crash interrupted, a create it rolled back). Each is moved here with one rename and deleted by a low-priority thread while the daemon serves, so no removal, start or collection waits on deleting files |
 | `stats/` | what the daemon spent its time on, a JSON-lines file a day (see [Statistics](#statistics)) |
-| `mirror.git/` | shallow commits fetched from git upstreams of attached checkouts (see [remote](remote.md#committed-content-from-the-git-upstream)) |
+| `mirror.git/`, `mirror.git.sha1/` or `mirror.git.sha256/` | shallow commits fetched from git upstreams of attached checkouts, separated by object format (see [remote](remote.md#committed-content-from-the-git-upstream)) |
 | `node_id` | this daemon's random id; attach offers carry it so the remote tells this daemon's folders apart from other machines' |
+
+A new `store/` uses SHA-256. Existing stores keep their format. A `format`
+file identifies a SHA-256 store; older SHA-1 stores have no marker. Folders
+outside Git use the primary store. Each Git repository uses its own object
+format, so a clean tracked file can keep its Git blob id. When a nested
+repository uses the other format, the parent tree links to its capture
+instead of mixing object id widths in one tree. Garbage collection follows
+these links across both stores.
 
 Repeated ordinary `new` captures share an existing base when a fresh,
 stat-cache-backed capture matches its tree, file/directory metadata, rules,
@@ -158,7 +167,7 @@ whole filesystem block. Larger manifests stay files, since every registry change
 rewrites `state.json` with everything embedded in it. Small manifest files left
 by a crash or an older build move into `state.json` on reopen.
 Copy-up and Git hashing still process whole changed files; chunking reduces
-retained history, not the work of computing a Git SHA-1.
+retained history, not the work of computing a Git object id.
 
 Renaming a directory moves none of its files. One whose tree the base or a
 frozen layer holds in part takes a `.wh..wh.redirect` marker naming where
@@ -167,7 +176,9 @@ through every lower level, as overlayfs's `redirect_dir` does; so `mv target
 target.old` over a large build directory costs the upper's part of the tree,
 not a copy of it. Redirects move with their directories, freeze into layers
 (a stored layer keeps them in its manifest), and snapshot trees, hashes and
-diffs fold them like any other entry.
+diffs fold them like any other entry. A snapshot can reuse the original
+tree when the object format stays the same. Moving files across formats
+requires hashing their contents in the destination format.
 
 Unreferenced layers, bases and store objects are collected in the background.
 A layer or cache snapshot that goes is not deleted there, nor is the upper of
@@ -193,8 +204,9 @@ content. There is no optional verify-on-read mode. A restart cuts a pack's torn
 tail. Collection retains transitive delta bases and chunk dependencies,
 following each dependency once per sweep. It waits for running captures and,
 without holding up reads or other writes, for chunked ingests in flight, and
-replaces `store/epoch` before it removes anything; a folder's stat cache trusts its
-object ids without checking the store only while that epoch is unchanged. A
+replaces each affected store's `epoch` before removing objects there.
+A folder's stat cache trusts its object ids without checking the stores
+only while their epochs are unchanged. A
 pack is normally rewritten, its live frames copied without recompressing, once a
 quarter of it is garbage. Removing an object also rewrites every pack holding
 a shadow copy from an interrupted rewrite, even below that threshold, so a

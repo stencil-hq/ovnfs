@@ -145,11 +145,11 @@ func (r *Registry) Diff(ctx context.Context, args api.DiffArgs) (api.DiffReply, 
 		var patch strings.Builder
 		kept := reply.Changes[:0:0]
 		for _, c := range reply.Changes {
-			old, err := r.content(h, from[c.Path], supply{path: c.Path})
+			old, err := supply{path: c.Path}.read(h.base, from[c.Path])
 			if err != nil {
 				return api.DiffReply{}, coded(err)
 			}
-			cur, err := r.content(h, now.files[c.Path], now.supplier(c.Path))
+			cur, err := now.supplier(c.Path).read(h.base, now.files[c.Path])
 			if err != nil {
 				return api.DiffReply{}, coded(err)
 			}
@@ -243,22 +243,6 @@ func union(a, b map[string]store.File) map[string]store.File {
 	maps.Copy(out, a)
 	maps.Copy(out, b)
 	return out
-}
-
-// content reads a leaf's bytes where from names: from the layer that supplied
-// it, else the store or the source's git objects.
-func (r *Registry) content(h *checkoutRecord, f store.File, from supply) ([]byte, error) {
-	if f.ID == "" || f.Mode == store.ModeDir {
-		return nil, nil
-	}
-	if from.layer != nil {
-		if f.Mode == store.ModeSymlink {
-			target, err := from.layer.Readlink(from.path)
-			return []byte(target), err
-		}
-		return from.layer.ReadFile(from.path)
-	}
-	return h.base.view.Blob(from.path, f.ID)
 }
 
 // binaryContent reports whether either side of a change is binary, as git
@@ -789,7 +773,7 @@ func (r *Registry) holdsPullMarkers(h *checkoutRecord, bases folderBases, p stri
 // writing conflict markers where both sides changed the same lines of a text file.
 func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs store.File, baseRead, theirRead func(string, store.OID) ([]byte, error), s sides, dry, allowMarkers bool, changes *changeLog) (outcome, string, error) {
 	dst := filepath.Join(root, filepath.FromSlash(p))
-	ours, isDir, err := leafAt(dst)
+	ours, isDir, err := leafAt(dst, h.base.view.Format(p))
 	if err != nil {
 		return 0, "", err
 	}
@@ -851,7 +835,7 @@ func hasMarkersAt(name string) (bool, error) {
 }
 
 // leafAt reads the folder's current state of a path as a tree leaf (zero when absent).
-func leafAt(name string) (store.File, bool, error) {
+func leafAt(name string, format store.Format) (store.File, bool, error) {
 	info, err := hostfile.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return store.File{}, false, nil
@@ -868,9 +852,9 @@ func leafAt(name string) (store.File, bool, error) {
 	}
 	if mode == store.ModeSymlink {
 		target, err := os.Readlink(name)
-		return store.File{Mode: mode, ID: store.HashBytes("blob", []byte(filepath.ToSlash(target)))}, false, err
+		return store.File{Mode: mode, ID: format.HashBytes("blob", []byte(filepath.ToSlash(target)))}, false, err
 	}
-	id, _, err := store.HashFile(name)
+	id, _, err := format.HashFile(name)
 	return store.File{Mode: mode, ID: id}, false, err
 }
 

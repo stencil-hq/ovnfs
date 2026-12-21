@@ -152,13 +152,14 @@ func TestInitBareMatchesGit(t *testing.T) {
 	isolate(t)
 	for _, tc := range []struct {
 		name   string
+		format object.Format
 		global string
 		env    map[string]string
 	}{
-		{name: "default"},
-		{name: "defaultBranch", global: "[init]\n\tdefaultBranch = trunk\n"},
-		{name: "sha256-config", global: "[init]\n\tdefaultObjectFormat = sha256\n"},
-		{name: "sha256-env", env: map[string]string{"GIT_DEFAULT_HASH": "sha256"}},
+		{name: "default", format: object.SHA1},
+		{name: "defaultBranch", format: object.SHA1, global: "[init]\n\tdefaultBranch = trunk\n"},
+		{name: "sha256-over-config", format: object.SHA256, global: "[init]\n\tdefaultObjectFormat = sha1\n"},
+		{name: "sha256-over-env", format: object.SHA256, env: map[string]string{"GIT_DEFAULT_HASH": "sha1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.global != "" {
@@ -171,8 +172,8 @@ func TestInitBareMatchesGit(t *testing.T) {
 			}
 			base := t.TempDir()
 			theirs, ours := filepath.Join(base, "theirs"), filepath.Join(base, "ours")
-			git(t, base, "init", "-q", "--bare", theirs)
-			r, err := InitBare(ours)
+			git(t, base, "init", "-q", "--bare", "--object-format="+tc.format.String(), theirs)
+			r, err := InitBare(ours, tc.format)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -199,7 +200,7 @@ func TestInitBareMatchesGit(t *testing.T) {
 			if got := git(t, ours, "rev-parse", "--is-bare-repository"); got != "true" {
 				t.Fatalf("git sees bare = %s", got)
 			}
-			again, err := InitBare(ours)
+			again, err := InitBare(ours, tc.format)
 			if err != nil || again.GitDir != r.GitDir {
 				t.Fatalf("InitBare on existing: %+v %v", again, err)
 			}
@@ -212,7 +213,7 @@ func TestInitBareMatchesGit(t *testing.T) {
 		t.Setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
 		t.Setenv("GIT_DEFAULT_REF_STORAGE_FORMAT", "reftable")
 		dir := filepath.Join(t.TempDir(), "r")
-		r, err := InitBare(dir)
+		r, err := InitBare(dir, object.SHA1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,7 +229,7 @@ func TestInitBareMatchesGit(t *testing.T) {
 		global := filepath.Join(t.TempDir(), "global")
 		writeFile(t, global, "[init]\n\tdefaultBranch = a..b\n")
 		t.Setenv("GIT_CONFIG_GLOBAL", global)
-		if _, err := InitBare(filepath.Join(t.TempDir(), "r")); err == nil {
+		if _, err := InitBare(filepath.Join(t.TempDir(), "r"), object.SHA1); err == nil {
 			t.Fatal("invalid initial branch accepted")
 		}
 	})

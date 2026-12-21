@@ -55,7 +55,7 @@ func TestFetchOrigin(t *testing.T) {
 		testGit(t, r.Top, "add", "later.txt")
 		testGit(t, r.Top, "commit", "-qm", "later")
 
-		m, err := InitBare(filepath.Join(t.TempDir(), "mirror.git"))
+		m, err := InitBare(filepath.Join(t.TempDir(), "mirror.git"), first)
 		if err != nil {
 			t.Fatal(err)
 		}

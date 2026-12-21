@@ -116,7 +116,7 @@ func (s *Store) CacheUsage() (used, limit int64) {
 // or object file on first use. ok is false when the cache is off, the object is larger than the
 // per-object limit, or it is missing. The slice is shared and immutable: callers must not modify it.
 func (s *Store) Cached(id OID) (data []byte, ok bool) {
-	if s.cache == nil || !id.Valid() {
+	if s = s.route(id); s == nil || s.cache == nil {
 		return nil, false
 	}
 	if data, ok := s.cache.get(id); ok {
