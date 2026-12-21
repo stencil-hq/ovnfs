@@ -555,6 +555,7 @@ type tree struct {
 	sorted []string          // parent paths, for prefix removal without full scans
 	added  pathSet           // paths set by layers
 	from   map[string]supply // path → where its content is read, unless the parent tree's leaf at path
+	below  []*overlay.Layer  // the checkout's layers below the fold's parent, newest first
 }
 
 // supply names where a leaf's content is read: the entry at path of layer, or

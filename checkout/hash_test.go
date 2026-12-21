@@ -715,6 +715,104 @@ func TestStoredLayerKeepsOnlyRawLeftovers(t *testing.T) {
 	check()
 }
 
+// TestPlanSizesTwiceMovedGitDirectory checks Plan counts unstored Git-backed
+// files moved before a snapshot and again while the head snapshot is unhashed,
+// in both object formats, at their fixture sizes.
+func TestPlanSizesTwiceMovedGitDirectory(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			isolateGit(t)
+			unstored := func(t *testing.T, f *fixture, paths ...string) {
+				t.Helper()
+				h, err := f.reg.lookupCheckout("c")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range paths {
+					leaf, ok := h.base.view.Leaf(p)
+					if !ok || leaf.ID == "" || f.reg.store.Has(leaf.ID) {
+						t.Fatalf("leaf %s = %+v, %v; want an unstored Git-backed blob", p, leaf, ok)
+					}
+				}
+			}
+			repo := func(t *testing.T, files map[string]string) string {
+				t.Helper()
+				dir := folder(t, files)
+				gitRun(t, dir, "init", "-q", "-b", "main", "--object-format="+format)
+				gitRun(t, dir, "add", "--all")
+				gitRun(t, dir, "commit", "-qm", "init")
+				return dir
+			}
+			t.Run("twice moved", func(t *testing.T) {
+				content := "tracked"
+				f := newFixture(t)
+				f.newCheckout(repo(t, map[string]string{"dir/a.txt": content}), "c")
+				unstored(t, f, "dir/a.txt")
+				renameCheckout(t, f, "c", "dir", "moved")
+				if _, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c", Wait: true}); err != nil {
+					t.Fatal(err)
+				}
+				renameCheckout(t, f, "c", "moved", "again")
+				plan, err := f.reg.Plan(ctx, api.PlanArgs{Checkout: "c"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if plan.Source.Files != 1 || plan.Source.Bytes != int64(len(content)) || !slices.Equal(plan.Source.Paths, []string{"again/a.txt"}) {
+					t.Fatalf("plan source = %+v, want 1 file and %d bytes at again/a.txt; the twice-moved Git-backed file must not size as zero", plan.Source, len(content))
+				}
+			})
+			t.Run("unhashed head replays redirects once", func(t *testing.T) {
+				contentDir, contentNew := "0123456789", "abc"
+				f := newFixture(t)
+				f.newCheckout(repo(t, map[string]string{"dir/a.txt": contentDir, "new/a.txt": contentNew}), "c")
+				unstored(t, f, "dir/a.txt", "new/a.txt")
+				renameCheckout(t, f, "c", "dir", "old")
+				if _, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c", Wait: true}); err != nil {
+					t.Fatal(err)
+				}
+				renameCheckout(t, f, "c", "new", "dir")
+				hashed := make(chan struct{})
+				release := make(chan struct{})
+				t.Cleanup(func() {
+					select {
+					case <-release:
+					default:
+						close(release)
+					}
+				})
+				f.reg.config.Emit = func(e Event) {
+					if e.Name == "hashed" {
+						close(hashed)
+						<-release
+					}
+				}
+				second, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-hashed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("second snapshot never hashed")
+				}
+				plan, err := f.reg.Plan(ctx, api.PlanArgs{Checkout: "c"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantBytes := int64(len(contentDir) + len(contentNew))
+				if plan.Source.Files != 2 || plan.Source.Bytes != wantBytes || !slices.Equal(plan.Source.Paths, []string{"dir/a.txt", "old/a.txt"}) {
+					t.Fatalf("plan source = %+v, want 2 files and %d bytes at dir/a.txt and old/a.txt; replaying the first redirect again sizes old/a.txt as new/a.txt", plan.Source, wantBytes)
+				}
+				close(release)
+				if _, err := f.reg.waitHashed(ctx, f.reg.snapshots[second.Snapshot.ID]); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
 // TestStoredLayerKeepsAppleDoubleSidecars checks that the AppleDouble sidecars
 // a macOS NFS client writes for xattrs, which stay raw, remain readable once
 // their snapshot's layer is stored, before and after a restart, though every

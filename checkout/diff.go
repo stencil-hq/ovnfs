@@ -23,11 +23,21 @@ import (
 // liveTree returns a checkout's current source files without freezing it: its nearest
 // hashed ancestor plus every newer layer and the live upper, hashed without storing.
 func (r *Registry) liveTree(h *checkoutRecord) (*tree, error) {
+	return r.liveTreeBelow(h, false)
+}
+
+// liveTreeBelow is liveTree; withBelow also retains the layers below the fold's
+// parent for Plan (see tree.below).
+func (r *Registry) liveTreeBelow(h *checkoutRecord, withBelow bool) (*tree, error) {
 	r.mu.RLock()
 	parent, layers, ready, err := r.ancestorTreeLocked(h.base, h.stack, h.meta.Head)
+	var below []*overlay.Layer
 	if err == nil && !ready {
 		// An ancestor is still hashing; start from the base and replay every layer.
 		parent, layers, _, err = r.ancestorTreeLocked(h.base, h.stack, nil)
+	} else if err == nil && withBelow {
+		// The layers below the parent tree know the capture paths its leaves had.
+		below, err = r.layerStackLocked(h.stack[len(layers):], h.meta.Base)
 	}
 	r.mu.RUnlock()
 	if err != nil {
@@ -46,6 +56,7 @@ func (r *Registry) liveTree(h *checkoutRecord) (*tree, error) {
 	if err != nil {
 		return nil, err
 	}
+	t.below = below
 	for _, l := range append(layers, upper) {
 		if err := t.apply(l); err != nil {
 			return nil, err
