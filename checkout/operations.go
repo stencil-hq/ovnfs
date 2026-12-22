@@ -1665,6 +1665,11 @@ func (r *Registry) remove(ctx context.Context, args api.RmArgs, picked time.Time
 		err = r.dropCheckoutSnapshots(name, h.meta.Life)
 	}
 	removeErr := r.removeCheckoutFiles(h.meta.dir())
+	// Before the reservation goes: a checkout created under the name must not
+	// find the file servers still caching this one's root.
+	if r.config.Removed != nil {
+		r.config.Removed(name)
+	}
 	r.mu.Lock()
 	if removeErr == nil {
 		delete(r.reserved, name)

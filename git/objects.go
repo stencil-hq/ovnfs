@@ -15,6 +15,9 @@ type Objects struct {
 	db     *repo.Objects
 }
 
+// UsesSHA256 reports whether Git names objects with SHA-256 rather than SHA-1.
+func (r *Repo) UsesSHA256() bool { return r.repo.Format == object.SHA256 }
+
 // Objects opens r's object database for reading.
 func (r *Repo) Objects() (*Objects, error) {
 	db, err := r.repo.OpenObjects()

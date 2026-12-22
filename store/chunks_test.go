@@ -52,7 +52,11 @@ func copyOnly(t *testing.T, s *Store, path string) {
 // Small random overwrites, insertions and appends resynchronize rather than
 // storing the remainder of a multi-MiB blob, including after pack rollover.
 func TestChunkedFileHistory(t *testing.T) {
-	s := openStoreCache(t, 0)
+	eachFormat(t, testChunkedFileHistory)
+}
+
+func testChunkedFileHistory(t *testing.T, format Format) {
+	s := openFormat(t, format, 0)
 	s.packs.limit = 128 << 10
 	path := filepath.Join(t.TempDir(), "file")
 	data := randomBody(23, 5<<20)
@@ -123,7 +127,11 @@ func TestChunkedFileHistory(t *testing.T) {
 // A chunked parent keeps the same representation even when the next file
 // lives on a reflink-capable device (for example after a peer transfer).
 func TestChunkedParentKeepsCDC(t *testing.T) {
-	s := openStoreCache(t, 0)
+	eachFormat(t, testChunkedParentKeepsCDC)
+}
+
+func testChunkedParentKeepsCDC(t *testing.T, format Format) {
+	s := openFormat(t, format, 0)
 	data := randomBody(27, 5<<20)
 	base, err := s.PutBytes(data)
 	if err != nil {
@@ -142,10 +150,14 @@ func TestChunkedParentKeepsCDC(t *testing.T) {
 // Large peer streams and in-memory blobs use CDC even on reflink-capable
 // filesystems; the receiving writer verifies the whole Git blob id first.
 func TestChunkedBytesAndWriter(t *testing.T) {
+	eachFormat(t, testChunkedBytesAndWriter)
+}
+
+func testChunkedBytesAndWriter(t *testing.T, format Format) {
 	data := randomBody(7, 2<<20)
-	id := HashBytes("blob", data)
+	id := format.HashBytes("blob", data)
 	for _, streamed := range []bool{false, true} {
-		s := openStoreCache(t, 0)
+		s := openFormat(t, format, 0)
 		if streamed {
 			w, err := s.NewBlobWriter(int64(len(data)))
 			if err != nil {
@@ -168,7 +180,7 @@ func TestChunkedBytesAndWriter(t *testing.T) {
 		if e, ok := s.packs.lookup(rawOf(id)); !ok || e.flags != frameManifest {
 			t.Fatal("large body not chunked")
 		}
-		cached, err := Open(filepath.Dir(s.objects), 64<<20)
+		cached, err := format.Open(filepath.Dir(s.objects), 64<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -219,7 +231,7 @@ func TestChunkedLargeLogicalSize(t *testing.T) {
 	}
 	rootRefs = append(rootRefs, chunkRef{leaf, int64(len(block))})
 	size := int64(1<<32) + int64(len(block))
-	h := newHash("blob", size)
+	h := SHA1.newHash("blob", size)
 	for range int64(1<<32)/int64(len(block)) + 1 {
 		h.Write(block)
 	}
@@ -286,9 +298,13 @@ func TestLargeReflinkRemainsLoose(t *testing.T) {
 // A pre-CDC loose parent remains readable while its copy-only successor
 // switches representation without dictionary-compressing the entire file.
 func TestChunkedLegacyParent(t *testing.T) {
-	s := openStoreCache(t, 0)
+	eachFormat(t, testChunkedLegacyParent)
+}
+
+func testChunkedLegacyParent(t *testing.T, format Format) {
+	s := openFormat(t, format, 0)
 	data := randomBody(9, 5<<20)
-	base := HashBytes("blob", data)
+	base := s.HashBytes("blob", data)
 	if err := writeExclusive(s.objectPath(base), data); err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +325,11 @@ func TestChunkedLegacyParent(t *testing.T) {
 // below the rewrite threshold retain their dependencies too. Open readers
 // pin packs, so a subsequent sweep may remove everything without breaking them.
 func TestChunkedSweepAndOpenReader(t *testing.T) {
-	s := openStoreCache(t, 0)
+	eachFormat(t, testChunkedSweepAndOpenReader)
+}
+
+func testChunkedSweepAndOpenReader(t *testing.T, format Format) {
+	s := openFormat(t, format, 0)
 	s.packs.limit = 128 << 10
 	// More than manifestFanout leaves exercises transitive private pages.
 	data := randomBody(11, 4<<20)
@@ -394,6 +414,100 @@ func TestChunkedConcurrentPublicationAndSweep(t *testing.T) {
 	wg.Wait()
 }
 
+// A Sweep on a pair waiting for a chunked ingest lets reads and publications
+// in either format proceed, and keeps the chunks the ingest stored before its
+// manifest.
+func TestPairSweepDuringIngest(t *testing.T) {
+	eachFormat(t, testPairSweepDuringIngest)
+}
+
+func testPairSweepDuringIngest(t *testing.T, format Format) {
+	dir := filepath.Join(t.TempDir(), "store")
+	st, err := OpenPair(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := SHA1
+	if format == SHA1 {
+		other = SHA256
+	}
+	if _, err := st.For(other).PutBytes([]byte("materialize the other format")); err != nil {
+		t.Fatal(err)
+	}
+	s := st.For(format)
+	small, err := s.PutBytes([]byte("small and resident"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := randomBody(41, 1<<20)
+	id := s.HashBytes("blob", data)
+	root, err := s.PutTree([]Entry{{Name: "large", Mode: ModeFile, ID: id}, {Name: "small", Mode: ModeFile, ID: small}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ingested := make(chan error, 1)
+	go func() { ingested <- s.putChunks(id, pr) }()
+	if _, err := pw.Write(data[:len(data)/2]); err != nil {
+		t.Fatal(err)
+	}
+	swept := make(chan error, 1)
+	go func() {
+		_, err := st.Sweep([]OID{root}, time.Now().Add(time.Minute))
+		swept <- err
+	}()
+	// Wait until the Sweep has marked and waits for the ingest.
+	for s.ingest.TryRLock() {
+		s.ingest.RUnlock()
+		select {
+		case err := <-swept:
+			t.Fatalf("Sweep ended during an ingest: %v", err)
+		default:
+			runtime.Gosched()
+		}
+	}
+	served := make(chan error, 1)
+	go func() {
+		if _, ok := s.Cached(small); !ok {
+			served <- errors.New("resident blob not served")
+			return
+		}
+		for _, f := range []Format{SHA1, SHA256} {
+			if _, err := st.For(f).PutBytes([]byte("published meanwhile " + fmt.Sprint(f))); err != nil {
+				served <- err
+				return
+			}
+		}
+		served <- nil
+	}()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		pw.CloseWithError(errors.New("stalled"))
+		t.Fatal("reads and publications stalled behind a Sweep waiting for an ingest")
+	}
+	if _, err := pw.Write(data[len(data)/2:]); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	if err := <-ingested; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-swept; err != nil {
+		t.Fatal(err)
+	}
+	mustRead(t, st, id, data)
+	reopened, err := OpenPair(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRead(t, reopened, id, data)
+}
+
 // A Sweep waiting for a chunked ingest to end lets reads and publications
 // proceed meanwhile, and keeps the chunks the ingest stored before its manifest.
 func TestChunkedIngestDuringSweep(t *testing.T) {
@@ -465,7 +579,11 @@ func TestChunkedIngestDuringSweep(t *testing.T) {
 // Restart scans discard a torn manifest tail while preserving previously
 // published chunk graphs, including their references in sealed pack indexes.
 func TestChunkedRestartTornManifest(t *testing.T) {
-	s := openStoreCache(t, 0)
+	eachFormat(t, testChunkedRestartTornManifest)
+}
+
+func testChunkedRestartTornManifest(t *testing.T, format Format) {
+	s := openFormat(t, format, 0)
 	s.packs.limit = 128 << 10
 	data := randomBody(33, 2<<20)
 	id, err := s.PutBytes(data)
@@ -483,7 +601,7 @@ func TestChunkedRestartTornManifest(t *testing.T) {
 	if !ok {
 		t.Fatal("missing leaf")
 	}
-	torn := manifestFrame(rawOf(HashBytes("blob", []byte("uncommitted"))), manifestData([]chunkRef{{leaf, int64(e.raw)}}), 0)
+	torn := manifestFrame(rawOf(s.HashBytes("blob", []byte("uncommitted"))), manifestData([]chunkRef{{leaf, int64(e.raw)}}), 0)
 	if _, err := s.packs.active.f.WriteAt(torn[:len(torn)-1], s.packs.end); err != nil {
 		t.Fatal(err)
 	}
@@ -495,9 +613,13 @@ func TestChunkedRestartTornManifest(t *testing.T) {
 }
 
 func TestChunkedCorruption(t *testing.T) {
+	eachFormat(t, testChunkedCorruption)
+}
+
+func testChunkedCorruption(t *testing.T, format Format) {
 	for _, what := range []string{"chunk checksum", "chunk hash", "manifest length", "missing chunk", "manifest cycle"} {
 		t.Run(what, func(t *testing.T) {
-			s := openStoreCache(t, 0)
+			s := openFormat(t, format, 0)
 			id, err := s.PutBytes(randomBody(15, 2<<20))
 			if err != nil {
 				t.Fatal(err)
@@ -520,13 +642,14 @@ func TestChunkedCorruption(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				header := target.format().header()
 				switch what {
 				case "chunk checksum", "chunk hash":
 					frame[len(frame)-1] ^= 0xff
 				case "manifest length":
-					binary.LittleEndian.PutUint64(frame[frameHeader:], 1<<63)
+					binary.LittleEndian.PutUint64(frame[header:], 1<<63)
 				case "manifest cycle":
-					copy(frame[frameHeader+manifestHeader:], target[:])
+					copy(frame[header+manifestHeader:], target[:])
 				}
 				if what != "chunk checksum" {
 					sealFrame(frame, target, e.flags, int(e.raw), e.at)
@@ -545,10 +668,14 @@ func TestChunkedCorruption(t *testing.T) {
 // Typed tree deltas preserve Git tree IDs, rebase at rollover, and keep full
 // chain roots during GC without retaining the children of obsolete trees.
 func TestTreeWriterDeltaRollover(t *testing.T) {
-	s := openStoreCache(t, 0)
+	eachFormat(t, testTreeWriterDeltaRollover)
+}
+
+func testTreeWriterDeltaRollover(t *testing.T, format Format) {
+	s := openFormat(t, format, 0)
 	entries := make([]Entry, 4000)
 	for i := range entries {
-		entries[i] = Entry{Name: fmt.Sprintf("file-%05d", i), Mode: ModeFile, ID: HashBytes("blob", randomBody(uint64(i), 20))}
+		entries[i] = Entry{Name: fmt.Sprintf("file-%05d", i), Mode: ModeFile, ID: s.HashBytes("blob", randomBody(uint64(i), 20))}
 	}
 	w := s.NewTreeWriter()
 	like, err := w.Put(entries)
@@ -557,7 +684,7 @@ func TestTreeWriterDeltaRollover(t *testing.T) {
 	}
 	versions := map[OID][]Entry{like: append([]Entry(nil), entries...)}
 	for i := range deltaDepth + 4 {
-		entries[i].ID = HashBytes("blob", []byte(fmt.Sprint("changed ", i)))
+		entries[i].ID = s.HashBytes("blob", []byte(fmt.Sprint("changed ", i)))
 		id, err := w.PutLike(entries, like)
 		if err != nil {
 			t.Fatal(err)
@@ -578,8 +705,8 @@ func TestTreeWriterDeltaRollover(t *testing.T) {
 			if err != nil || len(got) != len(want) {
 				t.Fatal("tree delta unreadable", err)
 			}
-			body, err := encodeTree(got)
-			if err != nil || HashBytes("tree", body) != id {
+			body, err := s.encodeTree(got)
+			if err != nil || s.HashBytes("tree", body) != id {
 				t.Fatal("tree delta changed Git ID", err)
 			}
 		}

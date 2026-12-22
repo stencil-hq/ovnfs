@@ -467,7 +467,7 @@ func (b *Base) blobFile(p string, id store.OID) (overlay.Content, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := st.PutBytes(data); err != nil {
+		if _, err := st.For(id.Format()).PutBytes(data); err != nil {
 			return nil, err
 		}
 		// PutBytes made a small blob resident; serve it without reopening.

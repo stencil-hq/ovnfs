@@ -113,7 +113,7 @@ func TestCaptureHashesConvertedContent(t *testing.T) {
 // TestCaptureReusesKnownContent hashes only what changed since the last capture,
 // and takes clean tracked files' ids from the git index without reading them.
 func TestCaptureReusesKnownContent(t *testing.T) {
-	st, err := store.Open(t.TempDir(), 64<<20)
+	st, err := store.OpenPair(filepath.Join(t.TempDir(), "store"), 64<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,10 +147,10 @@ func TestCaptureReusesKnownContent(t *testing.T) {
 	repo := t.TempDir()
 	write(t, filepath.Join(repo, "tracked.txt"), "t")
 	write(t, filepath.Join(repo, "nested", "inner.txt"), "i")
-	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "init", "-q", "--object-format=sha1")
 	runGit(t, repo, "add", "tracked.txt")
 	runGit(t, repo, "commit", "-qm", "init")
-	runGit(t, filepath.Join(repo, "nested"), "init", "-q")
+	runGit(t, filepath.Join(repo, "nested"), "init", "-q", "--object-format=sha256")
 	// The index's racy-clean rule needs the index to be newer than the file.
 	time.Sleep(10 * time.Millisecond)
 	runGit(t, repo, "update-index", "--refresh")
@@ -160,6 +160,30 @@ func TestCaptureReusesKnownContent(t *testing.T) {
 	}
 	if len(res.Repos) != 2 || res.Repos[1].Path != "nested" || res.Roots["nested/.git"] != rules.Local {
 		t.Fatalf("repos %+v, nested .git class %q", res.Repos, res.Roots["nested/.git"])
+	}
+}
+
+func TestCaptureSHA256ReusesTrackedContent(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	st, err := store.SHA256.Open(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q", "--object-format=sha256")
+	name := filepath.Join(repo, "tracked.txt")
+	write(t, name, "tracked")
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(name, old, old); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "tracked.txt")
+	res := capture(t, repo, st, "")
+	id := res.Files["tracked.txt"].ID
+	if id != store.SHA256.HashBytes("blob", []byte("tracked")) || st.Has(id) || res.Stats.Hashed != 0 {
+		t.Fatalf("expected native index reuse, got %s, stored %t, hashed %d", id, st.Has(id), res.Stats.Hashed)
 	}
 }
 
@@ -182,7 +206,7 @@ func TestCaptureRemembersTrackedContent(t *testing.T) {
 	if err := os.Chtimes(filepath.Join(repo, "tracked.txt"), old, old); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "init", "-q", "--object-format=sha1")
 	runGit(t, repo, "add", "tracked.txt")
 	runGit(t, repo, "commit", "-qm", "init")
 	time.Sleep(10 * time.Millisecond)

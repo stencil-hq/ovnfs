@@ -20,7 +20,6 @@ const (
 	manifestFanout = 128
 	manifestDepth  = 16
 	manifestHeader = 8
-	manifestRecord = 28
 	// gearWindow is how many trailing bytes the gear hash depends on.
 	gearWindow = 64
 	// gearShift keeps the gear hash's top 13 bits, which must be zero at a
@@ -34,33 +33,34 @@ type chunkRef struct {
 }
 
 func manifestData(refs []chunkRef) []byte {
-	data := make([]byte, manifestHeader+manifestRecord*len(refs))
+	width := refs[0].id.format().Size()
+	record := width + 8
+	data := make([]byte, manifestHeader+record*len(refs))
 	var total uint64
 	for i, ref := range refs {
-		off := manifestHeader + i*manifestRecord
-		copy(data[off:], ref.id[:])
-		binary.LittleEndian.PutUint64(data[off+20:], uint64(ref.size))
+		off := manifestHeader + i*record
+		copy(data[off:], ref.id[:width])
+		binary.LittleEndian.PutUint64(data[off+width:], uint64(ref.size))
 		total += uint64(ref.size)
 	}
 	binary.LittleEndian.PutUint64(data, total)
 	return data
 }
 
-func parseManifest(data []byte) ([]chunkRef, int64, error) {
-	if len(data) < manifestHeader || (len(data)-manifestHeader)%manifestRecord != 0 || len(data) > manifestHeader+manifestFanout*manifestRecord {
+func (f Format) parseManifest(data []byte) ([]chunkRef, int64, error) {
+	record := f.Size() + 8
+	if len(data) < manifestHeader || (len(data)-manifestHeader)%record != 0 || len(data) > manifestHeader+manifestFanout*record {
 		return nil, 0, errCorrupt
 	}
-	refs := make([]chunkRef, (len(data)-manifestHeader)/manifestRecord)
+	refs := make([]chunkRef, (len(data)-manifestHeader)/record)
 	var total uint64
 	for i := range refs {
-		off := manifestHeader + i*manifestRecord
-		copy(refs[i].id[:], data[off:])
-		n := binary.LittleEndian.Uint64(data[off+20:])
+		id, n := f.manifestRef(data, i)
 		if n == 0 || n > 1<<60 || total > 1<<60-n {
 			return nil, 0, errCorrupt
 		}
 		total += n
-		refs[i].size = int64(n)
+		refs[i] = chunkRef{id, int64(n)}
 	}
 	if total != binary.LittleEndian.Uint64(data) {
 		return nil, 0, errCorrupt
@@ -68,8 +68,15 @@ func parseManifest(data []byte) ([]chunkRef, int64, error) {
 	return refs, int64(total), nil
 }
 
+// manifestRef decodes reference i of manifest data: its id and length.
+func (f Format) manifestRef(data []byte, i int) (rawID, uint64) {
+	off := manifestHeader + i*(f.Size()+8)
+	return binaryID(data[off : off+f.Size()]), binary.LittleEndian.Uint64(data[off+f.Size():])
+}
+
 func manifestFrame(id rawID, data []byte, flags uint8) []byte {
-	frame := make([]byte, frameHeader, frameHeader+len(data))
+	header := id.format().header()
+	frame := make([]byte, header, header+len(data))
 	frame = append(frame, data...)
 	sealFrame(frame, id, flags|frameManifest, 0, time.Now().UnixNano())
 	return frame
@@ -115,7 +122,7 @@ func (b *chunkBuilder) add(ref chunkRef, level int) error {
 	}
 	refs := b.levels[level]
 	data := manifestData(refs)
-	id := rawOf(HashBytes("manifest", data))
+	id := rawOf(b.s.HashBytes("manifest", data))
 	if _, err := b.s.packs.add(manifestFrame(id, data, frameInternal)); err != nil {
 		return err
 	}
@@ -130,7 +137,7 @@ func (b *chunkBuilder) flush(chunk []byte) error {
 	if len(chunk) == 0 {
 		return nil
 	}
-	id := rawOf(HashBytes("chunk", chunk))
+	id := rawOf(b.s.HashBytes("chunk", chunk))
 	now := time.Now().UnixNano()
 	if !b.s.packs.touch(id, now) {
 		if _, err := b.s.packs.add(encodeFrame(id, chunk, now, frameChunk)); err != nil {
@@ -204,7 +211,7 @@ func (b *chunkBuilder) finish(id OID) error {
 			return err
 		}
 		data := manifestData(refs)
-		node := rawOf(HashBytes("manifest", data))
+		node := rawOf(b.s.HashBytes("manifest", data))
 		if _, err := b.s.packs.add(manifestFrame(node, data, frameInternal)); err != nil {
 			return err
 		}
@@ -254,21 +261,26 @@ func (s *Store) chunkStage(id OID, stage string) error {
 	return s.putChunks(id, in)
 }
 
+// chunkObject is one node of an open chunked blob: a chunk, located in its
+// pack, or a manifest page, which keeps its references as stored, so their
+// ids take only the store's width, and where each ends.
 type chunkObject struct {
-	id   rawID
-	e    packed
-	pf   *packFile
-	refs []chunkRef
-	ends []int64
-	size int64
+	pf     *packFile // a chunk's pack; nil for a manifest page
+	off    uint32
+	stored uint32
+	flags  uint8
+	refs   []byte // a manifest page's body
+	ends   []int64
+	size   int64
 }
 
 // chunkReader pins pack handles rather than blocking Sweep for its lifetime.
 // Its graph contains each stored dependency once, even for repeated pages;
 // corrupt manifests cannot expand exponentially into an unbounded leaf list.
 type chunkReader struct {
+	format Format
 	root   *chunkObject
-	nodes  map[rawID]*chunkObject
+	nodes  idMap[*chunkObject]
 	files  map[uint32]*packFile
 	size   int64
 	pos    int64
@@ -279,14 +291,14 @@ type chunkReader struct {
 func (s *Store) openChunks(id rawID) (*chunkReader, error) {
 	s.packs.appendMu.Lock()
 	defer s.packs.appendMu.Unlock()
-	r := &chunkReader{files: make(map[uint32]*packFile), nodes: make(map[rawID]*chunkObject)}
+	r := &chunkReader{format: s.Format, files: make(map[uint32]*packFile), nodes: newIDMap[*chunkObject](s.Format)}
 	active := make(map[rawID]bool)
 	var walk func(rawID, int64, int, bool) (*chunkObject, error)
 	walk = func(id rawID, want int64, depth int, root bool) (*chunkObject, error) {
 		if depth > manifestDepth || active[id] {
 			return nil, errCorrupt
 		}
-		if node := r.nodes[id]; node != nil {
+		if node, ok := r.nodes.get(id); ok {
 			if node.size != want {
 				return nil, errCorrupt
 			}
@@ -296,7 +308,6 @@ func (s *Store) openChunks(id rawID) (*chunkReader, error) {
 		if !ok {
 			return nil, fmt.Errorf("chunk dependency %s: %w", id.oid(), os.ErrNotExist)
 		}
-		node := &chunkObject{id: id, e: e}
 		if e.flags&frameChunk != 0 && !root {
 			if e.raw > chunkMax || int64(e.raw) != want {
 				return nil, errCorrupt
@@ -314,8 +325,8 @@ func (s *Store) openChunks(id rawID) (*chunkReader, error) {
 				}
 				r.files[e.pack] = pf
 			}
-			node.pf, node.size = pf, want
-			r.nodes[id] = node
+			node := &chunkObject{pf: pf, off: e.off, stored: e.stored, flags: e.flags, size: want}
+			r.nodes.set(id, node)
 			return node, nil
 		}
 		flags := uint8(frameManifest | frameInternal)
@@ -329,15 +340,15 @@ func (s *Store) openChunks(id rawID) (*chunkReader, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !root && rawOf(HashBytes("manifest", frame[frameHeader:])) != id {
+		body := frame[id.format().header():]
+		if !root && rawOf(s.HashBytes("manifest", body)) != id {
 			return nil, errCorrupt
 		}
-		refs, size, err := parseManifest(frame[frameHeader:])
+		refs, size, err := s.parseManifest(body)
 		if err != nil || !root && size != want {
 			return nil, errCorrupt
 		}
-		node.refs, node.size = refs, size
-		node.ends = make([]int64, len(refs))
+		node := &chunkObject{refs: body, ends: make([]int64, len(refs)), size: size}
 		active[id] = true
 		var end int64
 		for i, ref := range refs {
@@ -348,7 +359,7 @@ func (s *Store) openChunks(id rawID) (*chunkReader, error) {
 			node.ends[i] = end
 		}
 		delete(active, id)
-		r.nodes[id] = node
+		r.nodes.set(id, node)
 		return node, nil
 	}
 	root, err := walk(id, 0, 0, true)
@@ -360,30 +371,33 @@ func (s *Store) openChunks(id rawID) (*chunkReader, error) {
 	return r, nil
 }
 
-func (r *chunkReader) readNode(node *chunkObject, p []byte, off int64, depth int) (int, error) {
+// readNode reads node, the object id, from off into p.
+func (r *chunkReader) readNode(node *chunkObject, id rawID, p []byte, off int64, depth int) (int, error) {
 	if depth > manifestDepth {
 		return 0, errCorrupt
 	}
-	if node.e.flags&frameChunk != 0 {
-		frame := make([]byte, frameHeader+int(node.e.stored))
-		if _, err := node.pf.f.ReadAt(frame, int64(node.e.off)); err != nil {
+	if node.pf != nil {
+		e := packed{pack: node.pf.n, off: node.off, stored: node.stored, raw: uint32(node.size), flags: node.flags}
+		frame := make([]byte, r.format.header()+int(e.stored))
+		if _, err := node.pf.f.ReadAt(frame, int64(e.off)); err != nil {
 			return 0, err
 		}
-		if err := checkFrame(node.id, node.e, frame); err != nil {
+		if err := checkFrame(id, e, frame); err != nil {
 			return 0, err
 		}
-		data, err := decodeFrame(node.e, frame)
-		if err != nil || rawOf(HashBytes("chunk", data)) != node.id {
+		data, err := decodeFrame(e, frame)
+		if err != nil || rawOf(r.format.HashBytes("chunk", data)) != id {
 			return 0, errCorrupt
 		}
 		return copy(p, data[off:]), nil
 	}
 	n := 0
-	for i := sort.Search(len(node.ends), func(i int) bool { return node.ends[i] > off }); n < len(p) && i < len(node.refs); i++ {
-		ref := node.refs[i]
-		start := node.ends[i] - ref.size
+	for i := sort.Search(len(node.ends), func(i int) bool { return node.ends[i] > off }); n < len(p) && i < len(node.ends); i++ {
+		child, size := r.format.manifestRef(node.refs, i)
+		start := node.ends[i] - int64(size)
 		limit := min(len(p)-n, int(node.ends[i]-off))
-		k, err := r.readNode(r.nodes[ref.id], p[n:n+limit], off-start, depth+1)
+		next, _ := r.nodes.get(child)
+		k, err := r.readNode(next, child, p[n:n+limit], off-start, depth+1)
 		n += k
 		off += int64(k)
 		if err != nil {
@@ -407,7 +421,8 @@ func (r *chunkReader) ReadAt(p []byte, off int64) (int, error) {
 	if off >= r.size {
 		return 0, io.EOF
 	}
-	n, err := r.readNode(r.root, p[:min(int64(len(p)), r.size-off)], off, 0)
+	// The root is a manifest page, which needs no id to read.
+	n, err := r.readNode(r.root, rawID{}, p[:min(int64(len(p)), r.size-off)], off, 0)
 	if err == nil && n < len(p) {
 		err = io.EOF
 	}
@@ -457,7 +472,7 @@ func (s *Store) readChunks(id rawID) ([]byte, error) {
 	}
 	defer r.Close()
 	data, err := io.ReadAll(r)
-	if err == nil && rawOf(HashBytes("blob", data)) != id {
+	if err == nil && rawOf(s.HashBytes("blob", data)) != id {
 		err = errCorrupt
 	}
 	return data, err
@@ -473,7 +488,7 @@ func (s *Store) cloneChunks(id OID, dst string, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	h := newHash("blob", r.size)
+	h := s.newHash("blob", r.size)
 	_, err = io.Copy(io.MultiWriter(out, h), r)
 	if err == nil && sumOID(h) != id {
 		err = errCorrupt

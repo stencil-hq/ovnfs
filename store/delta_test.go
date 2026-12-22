@@ -52,8 +52,8 @@ func putLikeFile(t *testing.T, s *Store, data []byte, like OID) OID {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id != HashBytes("blob", data) || size != int64(len(data)) {
-		t.Fatalf("PutFileLike = %s %d, want %s %d", id, size, HashBytes("blob", data), len(data))
+	if id != s.HashBytes("blob", data) || size != int64(len(data)) {
+		t.Fatalf("PutFileLike = %s %d, want %s %d", id, size, s.HashBytes("blob", data), len(data))
 	}
 	return id
 }
@@ -62,8 +62,12 @@ func putLikeFile(t *testing.T, s *Store, data []byte, like OID) OID {
 // small file as deltas costing bytes proportional to the edit, keeps chains
 // within deltaDepth, and reads every version back, also after a reopen.
 func TestPutFileLikeDeltaChain(t *testing.T) {
+	eachFormat(t, testPutFileLikeDeltaChain)
+}
+
+func testPutFileLikeDeltaChain(t *testing.T, format Format) {
 	for _, size := range []int{800 << 10, 200 << 10} {
-		s := openStoreCache(t, 0)
+		s := openFormat(t, format, 0)
 		data := prose(uint64(size), size)
 		like := putLikeFile(t, s, data, "")
 		versions := map[OID][]byte{like: data}
@@ -151,13 +155,42 @@ func TestEncodeDeltaReleasesLargeBase(t *testing.T) {
 	t.Fatal("a pooled delta encoder kept its base's content alive")
 }
 
+// alignNextFrame stores a fresh incompressible pad so the next frame appended
+// to the active pack starts at an offset divisible by 256.
+func alignNextFrame(t *testing.T, s *Store) {
+	t.Helper()
+	pack := s.packs.packPath(0)
+	info, err := os.Stat(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := int((256 - (info.Size()+int64(s.header()))%256) % 256)
+	if pad == 0 {
+		pad = 256
+	}
+	if _, err := s.PutBytes(noisy("", pad)); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size()%256 != 0 {
+		t.Fatalf("next frame offset %d is not aligned", info.Size())
+	}
+}
+
 // TestSweepKeepsDeltaBases keeps the (old, unreachable) bases of a kept delta
 // chain, the first packed or loose, and removes them all once the delta goes.
 func TestSweepKeepsDeltaBases(t *testing.T) {
+	eachFormat(t, testSweepKeepsDeltaBases)
+}
+
+func testSweepKeepsDeltaBases(t *testing.T, format Format) {
 	for _, size := range []int{200 << 10, 2 << 20} {
-		s := openStore(t)
+		s := openFormat(t, format, 64<<20)
 		baseData := prose(9, size)
-		base := HashBytes("blob", baseData)
+		base := s.HashBytes("blob", baseData)
 		if size > cloneFile {
 			// A legacy loose base remains a valid dictionary on copy-only devices.
 			if err := writeExclusive(s.objectPath(base), baseData); err != nil {
@@ -173,6 +206,11 @@ func TestSweepKeepsDeltaBases(t *testing.T) {
 		middle, err := s.putLike(edit(baseData, 1), base)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if format == SHA256 {
+			// Start the next delta on a 256-byte boundary, where a version
+			// reading its record flags at the wrong offset sees none.
+			alignNextFrame(t, s)
 		}
 		next := edit(edit(baseData, 1), 2)
 		delta, err := s.putLike(next, middle)

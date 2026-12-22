@@ -143,7 +143,7 @@ func saveGitdir(st *store.Store, dir string, c *gitCache, skipHooks bool) (store
 	}
 	for _, d := range dirs {
 		if !parents[d] {
-			files[d] = store.File{Mode: store.ModeDir, ID: store.EmptyTree}
+			files[d] = store.File{Mode: store.ModeDir, ID: st.EmptyTree()}
 		}
 	}
 	tree, err := st.Build(files)
@@ -221,7 +221,7 @@ func (r *Registry) saveGit(h *checkoutRecord) (store.OID, error) {
 	if !h.meta.Git {
 		return "", nil
 	}
-	tree, err := saveGitdir(r.store, r.gitdirPath(h.meta.dir()), &h.git, r.config.GitHooks)
+	tree, err := saveGitdir(h.base.view.Store(), r.gitdirPath(h.meta.dir()), &h.git, r.config.GitHooks)
 	if err != nil && h.retired.Load() {
 		return "", failure("not_found", "no checkout %s", h.meta.Name)
 	}

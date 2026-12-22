@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/binary"
 	"errors"
@@ -34,41 +33,80 @@ import (
 // sweep, and so does everything reachable from a tree Build returned at or
 // after before. Sweep waits for every Hold to be released, then, once
 // marking ends, for chunked ingests in flight, and a new epoch begins before
-// the first object is removed.
+// the first object is removed. A sibling OpenPair did not find stays absent.
 func (s *Store) Sweep(roots []OID, before time.Time) (int, error) {
+	s = s.lead()
 	s.holds.Lock()
 	defer s.holds.Unlock()
-	loose, err := s.listLoose()
-	if err != nil {
-		return 0, fmt.Errorf("sweep: %w", err)
+	pair := []*Store{s}
+	if s.other != nil {
+		pair = append(pair, s.other)
 	}
-	live := s.packs.pin(loose)
-	defer s.packs.unpin()
+	// Only created stores hold objects; one not created yet stays so until
+	// the Sweep ends.
+	var stores []*Store
+	for _, st := range pair {
+		st.createMu.Lock()
+		defer st.createMu.Unlock()
+		if st.created.Load() {
+			stores = append(stores, st)
+		}
+	}
+	var live [2]*liveSet
+	for _, st := range stores {
+		loose, err := st.listLoose()
+		if err != nil {
+			return 0, fmt.Errorf("sweep: %w", err)
+		}
+		live[st.Format] = st.packs.pin(loose)
+		defer st.packs.unpin()
+	}
 	for _, root := range roots {
 		if err := s.mark(root, live); err != nil {
 			return 0, fmt.Errorf("sweep: %w", err)
 		}
 	}
-	s.ingest.Lock()
-	defer s.ingest.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// Builds register under s.mu, so every root registered so far is seen here.
-	s.rootsMu.Lock()
-	var recent []OID
-	for id, at := range s.roots {
-		if at.Before(before) {
-			delete(s.roots, id)
-		} else {
-			recent = append(recent, id)
+	// Mark both sides of every capture link before removing either side.
+	// Both ingests end before either publication lock is taken, so readers
+	// and publishers of one store never wait for an ingest into the other.
+	for _, st := range pair {
+		st.ingest.Lock()
+		defer st.ingest.Unlock()
+	}
+	for _, st := range pair {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+	}
+	// Roots registered through either handle, created or not, keep what they reach.
+	for _, st := range pair {
+		st.rootsMu.Lock()
+		var recent []OID
+		for id, at := range st.roots {
+			if at.Before(before) {
+				delete(st.roots, id)
+			} else {
+				recent = append(recent, id)
+			}
+		}
+		st.rootsMu.Unlock()
+		for _, root := range recent {
+			if err := st.mark(root, live); err != nil {
+				return 0, fmt.Errorf("sweep: %w", err)
+			}
 		}
 	}
-	s.rootsMu.Unlock()
-	for _, root := range recent {
-		if err := s.mark(root, live); err != nil {
-			return 0, fmt.Errorf("sweep: %w", err)
+	total := 0
+	for _, st := range stores {
+		n, err := st.sweep(live[st.Format], before)
+		total += n
+		if err != nil {
+			return total, err
 		}
 	}
+	return total, nil
+}
+
+func (s *Store) sweep(live *liveSet, before time.Time) (int, error) {
 	removed := 0
 	// begin starts a new epoch before the first removal.
 	begin := func() error {
@@ -85,7 +123,7 @@ func (s *Store) Sweep(roots []OID, before time.Time) (int, error) {
 	if s.cache != nil {
 		uncache = func(id rawID) { s.cache.remove(id.oid()) }
 	}
-	removed, err = s.packs.sweep(live, before.UnixNano(), begin, uncache)
+	removed, err := s.packs.sweep(live, before.UnixNano(), begin, uncache)
 	if err != nil {
 		return removed, fmt.Errorf("sweep: %w", err)
 	}
@@ -114,7 +152,7 @@ func (s *Store) Sweep(roots []OID, before time.Time) (int, error) {
 				continue
 			}
 			// Objects stored since marking began are fresh.
-			if isLive, listed := live.loose[rawOf(id)]; !listed || isLive {
+			if isLive, listed := live.loose.get(rawOf(id)); !listed || isLive {
 				continue
 			}
 			ok, err := olderThan(filepath.Join(dir, e.Name()), before)
@@ -141,8 +179,8 @@ func (s *Store) Sweep(roots []OID, before time.Time) (int, error) {
 }
 
 // listLoose lists the loose objects stored now, none of them marked live yet.
-func (s *Store) listLoose() (map[rawID]bool, error) {
-	loose := map[rawID]bool{}
+func (s *Store) listLoose() (idMap[bool], error) {
+	loose := newIDMap[bool](s.Format)
 	fanouts, err := os.ReadDir(s.objects)
 	if err != nil {
 		return nil, err
@@ -157,7 +195,7 @@ func (s *Store) listLoose() (map[rawID]bool, error) {
 		}
 		for _, e := range names {
 			if id := OID(fan.Name() + e.Name()); id.Valid() {
-				loose[rawOf(id)] = false
+				loose.set(rawOf(id), false)
 			}
 		}
 	}
@@ -167,8 +205,15 @@ func (s *Store) listLoose() (map[rawID]bool, error) {
 // mark adds id and, for trees, everything below it to live, walking tree
 // bodies in place. Roots and ModeDir entries are trees; other entries are
 // blobs and are not read.
-func (s *Store) mark(id OID, live *liveSet) error {
-	if id.Valid() && !s.packs.markLive(live, rawOf(id)) || id == EmptyTree {
+func (s *Store) mark(id OID, sets [2]*liveSet) error {
+	s = s.For(id.Format())
+	if s == nil {
+		return fmt.Errorf("missing store for tree %s", id)
+	}
+	// A store not created yet has no live set: it holds no tree to mark,
+	// and its empty tree is implied.
+	live := sets[s.Format]
+	if live != nil && id.Valid() && !s.packs.markLive(live, rawOf(id)) || id.IsEmptyTree() {
 		return nil
 	}
 	data, err := s.treeBody(id)
@@ -176,12 +221,20 @@ func (s *Store) mark(id OID, live *liveSet) error {
 		return err
 	}
 	var below error // a subtree's error, already described
-	err = walkTree(data, func(mode uint32, _ []byte, child rawID) error {
+	err = s.walkTree(data, func(mode uint32, _ []byte, child rawID) error {
 		if mode != ModeDir {
 			s.packs.markLive(live, child)
-			return nil
+			if mode != modeCapture {
+				return nil
+			}
+			target, err := s.captureTree(child.oid())
+			if err != nil {
+				return err
+			}
+			below = s.mark(target, sets)
+			return below
 		}
-		below = s.mark(child.oid(), live)
+		below = s.mark(child.oid(), sets)
 		return below
 	})
 	if err != nil && err != below {
@@ -194,25 +247,16 @@ func (s *Store) mark(id OID, live *liveSet) error {
 // files current when marking began, which keep their positions until the
 // Sweep ends, and a map for those found elsewhere (the active pack, packs
 // sealed since). Loose objects listed beforehand map to whether they are
-// live. Ids stored nowhere when marked are kept as raw ids, should they be
-// stored before the Sweep removes anything.
+// live. Ids stored nowhere when marked are kept in absent, should they be
+// stored before the Sweep removes anything. The maps keep ids at the
+// store's width.
 type liveSet struct {
-	srcs  []*idxFile // the pinned index files, in lookup order
-	offs  []int      // the position of each one's first record
-	bits  []uint64
-	other map[rawID]struct{}
-	loose map[rawID]bool
-	// absent is sorted and unique up to sorted, then appended to; compact
-	// sorts it again once it has doubled.
-	absent []rawID
-	sorted int
-}
-
-// compact sorts absent and drops repeats.
-func (l *liveSet) compact() {
-	slices.SortFunc(l.absent, func(a, b rawID) int { return bytes.Compare(a[:], b[:]) })
-	l.absent = slices.Clip(slices.Compact(l.absent))
-	l.sorted = len(l.absent)
+	srcs   []*idxFile // the pinned index files, in lookup order
+	offs   []int      // the position of each one's first record
+	bits   []uint64
+	other  idMap[struct{}]
+	loose  idMap[bool]
+	absent idMap[struct{}]
 }
 
 // pinnedIndex returns the position of x among the pinned index files, or -1.
@@ -230,16 +274,13 @@ func (l *liveSet) pinnedIndex(x *idxFile) int {
 // object neither packed nor listed loose is not recorded, and always new.
 func (l *liveSet) set(k, i int, id rawID, packed bool) bool {
 	added := false
-	if isLive, listed := l.loose[id]; listed {
+	if isLive, listed := l.loose.get(id); listed {
 		if !isLive {
-			l.loose[id] = true
+			l.loose.set(id, true)
 			added = true
 		}
 	} else if !packed {
-		l.absent = append(l.absent, id)
-		if len(l.absent) >= 2*l.sorted+1024 {
-			l.compact()
-		}
+		l.absent.set(id, struct{}{})
 		return true
 	}
 	switch {
@@ -251,8 +292,8 @@ func (l *liveSet) set(k, i int, id rawID, packed bool) bool {
 			added = true
 		}
 	default:
-		if _, ok := l.other[id]; !ok {
-			l.other[id] = struct{}{}
+		if _, ok := l.other.get(id); !ok {
+			l.other.set(id, struct{}{})
 			added = true
 		}
 	}
@@ -262,29 +303,29 @@ func (l *liveSet) set(k, i int, id rawID, packed bool) bool {
 // get reports whether id, packed at record i of pinned index file k (k -1
 // when elsewhere), is live.
 func (l *liveSet) get(k, i int, id rawID) bool {
-	if l.loose[id] {
+	if isLive, _ := l.loose.get(id); isLive {
 		return true
 	}
 	if k >= 0 {
 		b := l.offs[k] + i
 		return l.bits[b/64]&(1<<(b%64)) != 0
 	}
-	if _, ok := l.other[id]; ok {
+	if _, ok := l.other.get(id); ok {
 		return true
 	}
-	_, ok := slices.BinarySearchFunc(l.absent[:l.sorted], id, func(a, b rawID) int { return bytes.Compare(a[:], b[:]) })
+	_, ok := l.absent.get(id)
 	return ok
 }
 
 // pin starts a Sweep's marking against the current index files, deferring
 // merges until unpin so their records keep their positions; loose lists the
 // loose objects.
-func (p *packSet) pin(loose map[rawID]bool) *liveSet {
+func (p *packSet) pin(loose idMap[bool]) *liveSet {
 	p.appendMu.Lock()
 	defer p.appendMu.Unlock()
 	p.pinned = true
 	p.mu.RLock()
-	l := &liveSet{srcs: p.sources(), other: map[rawID]struct{}{}, loose: loose}
+	l := &liveSet{srcs: p.sources(), other: newIDMap[struct{}](p.format), loose: loose, absent: newIDMap[struct{}](p.format)}
 	p.mu.RUnlock()
 	total := 0
 	for _, x := range l.srcs {
@@ -343,10 +384,9 @@ func (p *packSet) sweep(l *liveSet, before int64, begin func() error, removed fu
 	p.flush()
 	p.touchMu.Unlock()
 	p.flushMu.Unlock()
-	l.compact()
 	p.mu.RLock()
 	v := &sweepView{p: p, l: l, before: before, srcs: p.sources()}
-	if len(p.entries) > 0 {
+	if p.entries.len() > 0 {
 		v.srcs = append(v.srcs, memIndex(encodeIndex(p.entries, p.active.n, p.end)))
 	}
 	p.mu.RUnlock()
@@ -463,7 +503,8 @@ func (v *sweepView) mark(id rawID) (added, packed, fresh bool) {
 func (v *sweepView) keepBases() error {
 	for k, x := range v.srcs {
 		for i := range x.n {
-			if x.record(i)[36]&(frameDelta|frameManifest) == 0 {
+			// The flags follow the id and four uint32 fields.
+			if x.record(i)[x.format.Size()+16]&(frameDelta|frameManifest) == 0 {
 				continue
 			}
 			id := x.id(i)
@@ -513,7 +554,7 @@ func (v *sweepView) follow(id rawID, descend func(rawID) bool) error {
 		if err != nil {
 			return fmt.Errorf("manifest %s: %w", id.oid(), err)
 		}
-		refs, _, _ := parseManifest(frame[frameHeader:])
+		refs, _, _ := id.format().parseManifest(frame[id.format().header():])
 		for _, ref := range refs {
 			if descend(ref.id) {
 				stack = append(stack, ref.id)
@@ -535,7 +576,7 @@ func (v *sweepView) removals() ([]uint64, map[uint32]bool, error) {
 				continue
 			}
 			e := x.entry(i)
-			indexed[e.pack] += frameHeader + int64(e.stored)
+			indexed[e.pack] += int64(x.format.header()) + int64(e.stored)
 			if x.at(i) < v.before && !v.live(k, i) {
 				b := v.offs[k] + i
 				dead[b/64] |= 1 << (b % 64)
@@ -547,7 +588,7 @@ func (v *sweepView) removals() ([]uint64, map[uint32]bool, error) {
 		deadBytes := map[uint32]int64{}
 		v.eachDead(dead, func(k, i int) {
 			e := v.srcs[k].entry(i)
-			deadBytes[e.pack] += frameHeader + int64(e.stored)
+			deadBytes[e.pack] += int64(v.srcs[k].format.header()) + int64(e.stored)
 		})
 		victims := map[uint32]bool{}
 		for n, d := range deadBytes {
@@ -648,7 +689,7 @@ func (v *sweepView) rewrite(n uint32, dead []uint64) error {
 		}
 		for i := range x.n {
 			b := v.offs[k] + i
-			if binary.LittleEndian.Uint32(x.record(i)[20:]) != n || dead[b/64]&(1<<(b%64)) != 0 {
+			if binary.LittleEndian.Uint32(x.record(i)[x.format.Size():]) != n || dead[b/64]&(1<<(b%64)) != 0 {
 				continue
 			}
 			if id := x.id(i); v.canonical(k, id) {
@@ -663,9 +704,9 @@ func (v *sweepView) rewrite(n uint32, dead []uint64) error {
 	p.mu.RLock()
 	pf := p.files[n]
 	p.mu.RUnlock()
-	buf := make([]byte, 0, frameHeader+cloneFile)
+	buf := make([]byte, 0, SHA256.header()+cloneFile)
 	for _, m := range frames {
-		buf = buf[:frameHeader+int(m.e.stored)]
+		buf = buf[:m.id.format().header()+int(m.e.stored)]
 		if _, err := pf.f.ReadAt(buf, int64(m.e.off)); err != nil {
 			return fmt.Errorf("rewrite pack %d: %w", n, err)
 		}
@@ -675,7 +716,7 @@ func (v *sweepView) rewrite(n uint32, dead []uint64) error {
 		}
 		m.e.pack, m.e.off = num, off
 		p.mu.Lock()
-		p.entries[m.id] = m.e
+		p.entries.set(m.id, m.e)
 		p.mu.Unlock()
 	}
 	return nil

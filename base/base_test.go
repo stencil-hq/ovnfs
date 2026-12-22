@@ -530,3 +530,35 @@ func TestOpenMigratesCaptureFiles(t *testing.T) {
 		t.Fatal("opened a base whose capture index is damaged")
 	}
 }
+
+// TestBaseFormatUsesLongestBoundary checks Base.Format picks the innermost
+// repository boundary containing a path and ignores merely similar prefixes.
+func TestBaseFormatUsesLongestBoundary(t *testing.T) {
+	st, err := store.OpenPair(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Base{config: Config{Store: st}, meta: Meta{Formats: map[string]store.Format{
+		"a":            store.SHA1,
+		"a/b":          store.SHA256,
+		"nested":       store.SHA1,
+		"nested/inner": store.SHA256,
+		"other/nested": store.SHA1,
+	}}}
+	for p, want := range map[string]store.Format{
+		"outer.txt":      store.SHA256,
+		"a/":             store.SHA1,
+		"a/x":            store.SHA1,
+		"a/b/":           store.SHA256,
+		"a/b/x":          store.SHA256,
+		"ab/x":           store.SHA256,
+		"nested/y":       store.SHA1,
+		"nested/inner/z": store.SHA256,
+		"nestedness/y":   store.SHA256,
+		"other/nested/w": store.SHA1,
+	} {
+		if got := b.Format(p); got != want {
+			t.Fatalf("Format(%q) = %d, want %d", p, got, want)
+		}
+	}
+}

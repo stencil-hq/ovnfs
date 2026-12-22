@@ -167,6 +167,38 @@ func TestJJWorkspaceCheckout(t *testing.T) {
 	}
 }
 
+// TestJJCheckoutInheritsMergeParents checks an OVNFS checkout workspace gets
+// the same merge parents as the folder's working copy instead of its nearest
+// immutable ancestor.
+func TestJJCheckoutInheritsMergeParents(t *testing.T) {
+	src := jjRepo(t)
+	jjRun(t, src, "new", "main", "-m", "left")
+	left := jjRun(t, src, "log", "--no-graph", "-r", "@", "-T", "commit_id")
+	jjRun(t, src, "new", "main", "-m", "right")
+	right := jjRun(t, src, "log", "--no-graph", "-r", "@", "-T", "commit_id")
+	jjRun(t, src, "new", left, right, "-m", "merge")
+	parents := func(dir string) []string {
+		t.Helper()
+		out := jjRun(t, dir, "--ignore-working-copy", "log", "--no-graph", "-r", "parents(@)", "-T", `commit_id ++ "\n"`)
+		got := strings.Fields(out)
+		slices.Sort(got)
+		return got
+	}
+	want := parents(src)
+	if len(want) != 2 {
+		t.Fatalf("folder working-copy parents = %v, want two", want)
+	}
+	f := newFixture(t)
+	f.newCheckout(src, "app")
+	exported := f.export("app")
+	if got := parents(exported); !slices.Equal(got, want) {
+		t.Fatalf("checkout working-copy parents = %v, want the folder's %v", got, want)
+	}
+	if workingCopy(t, exported) == workingCopy(t, src) {
+		t.Fatal("checkout and folder share a working-copy commit")
+	}
+}
+
 // TestJJForkGetsOwnWorkspace checks that a fork, a checkout from a snapshot and a
 // --rev checkout each get a workspace of their own, never the parent's .jj.
 func TestJJForkGetsOwnWorkspace(t *testing.T) {

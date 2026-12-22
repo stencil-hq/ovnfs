@@ -61,22 +61,26 @@ func newLinks(emit func(checkout.Event)) *links {
 	return &links{emit: emit, dial: sshOpen, ctx: ctx, cancel: cancel, sessions: map[string][]inLink{}, out: map[string]*outLink{}, offering: map[*outLink]struct{}{}, replacing: map[string]int{}}
 }
 
-// fetch serves checkout.Config.Fetch: it asks the session connected for key.
+// fetch serves checkout.Config.Fetch: it asks the newest session connected
+// for key that carries the wants.
 func (l *links) fetch(ctx context.Context, key string, wants []base.Want) error {
-	s, err := l.session(key)
+	pw := peerWants(wants)
+	s, err := l.session(key, pw)
 	if err != nil {
 		return err
 	}
-	return s.Fetch(ctx, peerWants(wants))
+	return s.Fetch(ctx, pw)
 }
 
-// search serves checkout.Config.Search: it asks the session connected for key.
+// search serves checkout.Config.Search: it asks the newest session connected
+// for key that carries the wants.
 func (l *links) search(ctx context.Context, key string, q grep.Query, wants []base.Want) ([]grep.Outcome, error) {
-	s, err := l.session(key)
+	pw := peerWants(wants)
+	s, err := l.session(key, pw)
 	if err != nil {
 		return nil, err
 	}
-	return s.Search(ctx, q, peerWants(wants))
+	return s.Search(ctx, q, pw)
 }
 
 // inLink is the inbound session a checkout here is attached through.
@@ -85,17 +89,26 @@ type inLink struct {
 	s        *peer.Session
 }
 
-// session returns the newest inbound session connected for key. Checkouts of
-// one folder each hold their own; any of them serves that folder's content.
-func (l *links) session(key string) (*peer.Session, error) {
+// session returns the newest inbound session connected for key whose protocol
+// version carries every want: a version 5 session, offered SHA-1 content
+// alone, cannot request SHA-256 ids. Checkouts of one folder each hold their
+// own; any of them serves that folder's content.
+func (l *links) session(key string, wants []peer.Want) (*peer.Session, error) {
 	l.mu.Lock()
 	var s *peer.Session
-	if ss := l.sessions[key]; len(ss) > 0 {
-		s = ss[len(ss)-1].s
+	for _, in := range slices.Backward(l.sessions[key]) {
+		if in.s.Carries(wants) {
+			s = in.s
+			break
+		}
 	}
+	connected := len(l.sessions[key]) > 0
 	l.mu.Unlock()
 	if s == nil {
 		_, src, _ := strings.Cut(key, " ")
+		if connected {
+			return nil, fmt.Errorf("%s is connected only through links that cannot carry SHA-256 objects; run `ovnfs attach` there again", src)
+		}
 		return nil, fmt.Errorf("%s is not connected; run `ovnfs attach` there again", src)
 	}
 	return s, nil
@@ -164,6 +177,7 @@ func (l *links) inbound(conn io.ReadWriteCloser) {
 		return l.reg.RemoteChanges(ctx, h.Name, offer.Tree)
 	})
 	s.SetPushHandler(func() []peer.Want { return peerWants(l.reg.Missing(key)) })
+	s.SetPushRoute(func(wants []peer.Want) (*peer.Session, error) { return l.session(key, wants) })
 	host, _ := os.Hostname()
 	if err := s.Reply(peer.Accepted{Checkout: h.Name, Path: h.Path, Host: host}); err != nil {
 		log.Printf("link from %s: %v", offer.Source, err)

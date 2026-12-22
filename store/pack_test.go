@@ -19,7 +19,7 @@ import (
 // reopen opens the store s lives in again, as a restarted process would, with the cache off.
 func reopen(t *testing.T, s *Store) *Store {
 	t.Helper()
-	again, err := Open(filepath.Dir(s.objects), 0)
+	again, err := s.Format.Open(filepath.Dir(s.objects), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,11 @@ func TestSyncBlobRequiresBackingPack(t *testing.T) {
 // TestPackTornTail drops an incomplete or garbled tail of the active pack at
 // Open, keeping every complete frame before it, and appends after the cut.
 func TestPackTornTail(t *testing.T) {
-	s := openStoreCache(t, 0)
+	eachFormat(t, testPackTornTail)
+}
+
+func testPackTornTail(t *testing.T, format Format) {
+	s := openFormat(t, format, 0)
 	var ids []OID
 	var bodies [][]byte
 	for i := range 5 {
@@ -149,12 +153,17 @@ func TestPackTornTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, tail := range map[string][]byte{
+	cuts := map[string][]byte{
 		"cut in payload": full[:len(full)-3],
 		"cut in header":  full[:int(last.off)+10],
 		"garbage after":  append(full[:last.off:last.off], bytes.Repeat([]byte{0xa5}, 200)...),
 		"zeroed tail":    append(full[:last.off:last.off], make([]byte, 4096)...),
-	} {
+	}
+	if format == SHA256 {
+		// Inside the extended part of the SHA-256 frame header.
+		cuts["cut in name"] = full[:int(last.off)+frameHeader+6]
+	}
+	for name, tail := range cuts {
 		t.Run(name, func(t *testing.T) {
 			if err := os.WriteFile(pack, tail, 0o644); err != nil {
 				t.Fatal(err)
@@ -271,7 +280,11 @@ func countFrames(p string, size int64) (int, error) {
 // TestSweepPacked removes old unreachable packed objects by rewriting their
 // packs, keeping reachable and recently stored ones readable, now and after a reopen.
 func TestSweepPacked(t *testing.T) {
-	s := openStore(t)
+	eachFormat(t, testSweepPacked)
+}
+
+func testSweepPacked(t *testing.T, format Format) {
+	s := openFormat(t, format, 64<<20)
 	s.packs.limit = 4 << 10
 	put := func(c string) OID {
 		id, err := s.PutBytes(noisy(c, 1000))
@@ -354,7 +367,7 @@ func TestSweepPacked(t *testing.T) {
 	}
 	var live int64
 	for _, e := range packedObjects(s) {
-		live += frameHeader + int64(e.stored)
+		live += int64(s.header()) + int64(e.stored)
 	}
 	if total != live {
 		t.Errorf("packs hold %d bytes for %d bytes of live frames", total, live)
@@ -803,9 +816,9 @@ func TestOpenMigratesUnsortedIndex(t *testing.T) {
 	}
 	old := time.Now().Add(-time.Hour).UnixNano()
 	s.packs.mu.Lock()
-	for id, e := range s.packs.entries {
+	for id, e := range s.packs.entries.all() {
 		e.at = old
-		s.packs.entries[id] = e
+		s.packs.entries.set(id, e)
 	}
 	s.packs.mu.Unlock()
 	nextPack(t, s)
@@ -872,7 +885,11 @@ func TestOpenMigratesUnsortedIndex(t *testing.T) {
 // TestPackIndexMerge merges sealed pack indexes into one, keeps freshness
 // written to an index across a reopen, and recovers from an interrupted merge.
 func TestPackIndexMerge(t *testing.T) {
-	s := openStoreCache(t, 0)
+	eachFormat(t, testPackIndexMerge)
+}
+
+func testPackIndexMerge(t *testing.T, format Format) {
+	s := openFormat(t, format, 0)
 	s.packs.limit = 4 << 10
 	bodies := map[OID][]byte{}
 	for i := range 200 {
@@ -923,5 +940,42 @@ func TestPackIndexMerge(t *testing.T) {
 	}
 	for id, want := range bodies {
 		mustRead(t, again, id, want)
+	}
+	// Removing every index leaves Open to rebuild them from the packs.
+	root := filepath.Dir(s.objects)
+	copied := t.TempDir()
+	if err := os.CopyFS(copied, os.DirFS(root)); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(copied, "packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if ext := filepath.Ext(e.Name()); ext == ".idx" || ext == ".midx" {
+			if err := os.Remove(filepath.Join(copied, "packs", e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rebuilt, err := format.Open(copied, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range bodies {
+		mustRead(t, rebuilt, id, want)
+	}
+	entries, err = os.ReadDir(filepath.Join(copied, "packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexes := 0
+	for _, e := range entries {
+		if ext := filepath.Ext(e.Name()); ext == ".idx" || ext == ".midx" {
+			indexes++
+		}
+	}
+	if indexes == 0 {
+		t.Error("Open rebuilt no index files for the scanned packs")
 	}
 }

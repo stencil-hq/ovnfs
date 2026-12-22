@@ -184,7 +184,7 @@ func reviseCapture(ctx context.Context, c Config, res *source.Result, revision *
 	if private {
 		privateLFS = make(map[string]git.LFSPointer)
 	}
-	tree, err := treeFiles(revision.Entries, *res, repo, git.AttributeOptions{Source: revision.Commit}, fork, privateLFS)
+	tree, err := treeFiles(c.Store, revision.Entries, *res, repo, git.AttributeOptions{Source: revision.Commit}, fork, privateLFS)
 	if err != nil {
 		return revisionProjection{}, err
 	}
@@ -356,7 +356,7 @@ func reviseCapture(ctx context.Context, c Config, res *source.Result, revision *
 	}
 	for dir := range dirs {
 		if _, leaf := files[dir]; !leaf && !view.dirs[dir].visible && !parents[dir] {
-			files[dir] = store.File{Mode: store.ModeDir, ID: store.EmptyTree}
+			files[dir] = store.File{Mode: store.ModeDir, ID: c.Store.EmptyTree()}
 		}
 	}
 	// Discard hidden roots from the folder whose parents REV left out.
@@ -388,7 +388,7 @@ func reviseCapture(ctx context.Context, c Config, res *source.Result, revision *
 		}
 	}
 	res.Files, res.Info, res.Roots, res.Repos, res.Domains, res.LFS = files, info, roots, repos, domains, tree.lfs
-	res.Tree, err = c.Store.Build(files)
+	res.Tree, err = c.Store.BuildCaptures(files, domains.Formats())
 	return projection, err
 }
 
