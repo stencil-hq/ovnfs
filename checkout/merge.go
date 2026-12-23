@@ -199,11 +199,22 @@ func (s sides) conflict(base, ours, theirs store.File) (why string, text bool) {
 // regular reports whether a leaf is a file rather than a symlink or directory.
 func regular(f store.File) bool { return f.Mode == store.ModeFile || f.Mode == store.ModeExec }
 
+// mergeMode gives theirs the mode a three-way merge against base leaves: ours'
+// where theirs kept base's, else theirs'. A file added in both counts as not
+// executable in base, so either side's bit stays.
+func mergeMode(base, ours, theirs store.File) store.File {
+	if theirs.Mode == base.Mode || base.ID == "" && theirs.Mode == store.ModeFile {
+		theirs.Mode = ours.Mode
+	}
+	return theirs
+}
+
 // mergeText merges a text file both sides changed. A clean merge comes back
-// merged, or skipped when ours already holds it; overlapping changes come back
-// marked, with the conflict markers to write. Ours still holding markers stays
-// unresolved, and content git cannot merge stays a conflict, why explaining it.
-func mergeText(labels git.Labels, ours, base, theirs []byte, why string) ([]byte, outcome, string) {
+// merged, or skipped when ours already holds it and chmod is unset;
+// overlapping changes come back marked, with the conflict markers to write.
+// Ours still holding markers stays unresolved, and content git cannot merge
+// stays a conflict, why explaining it.
+func mergeText(labels git.Labels, ours, base, theirs []byte, chmod bool, why string) ([]byte, outcome, string) {
 	if hasMarkers(ours) {
 		return nil, unresolved, "conflict markers are not resolved yet"
 	}
@@ -213,7 +224,7 @@ func mergeText(labels git.Labels, ours, base, theirs []byte, why string) ([]byte
 		return nil, conflict, why + " (" + err.Error() + ")"
 	case !clean:
 		return data, marked, why
-	case bytes.Equal(ours, data):
+	case !chmod && bytes.Equal(ours, data):
 		return nil, skipped, ""
 	}
 	return data, merged, ""
