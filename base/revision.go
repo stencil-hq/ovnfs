@@ -62,13 +62,55 @@ func (v *revisionView) ReadFile(p string) ([]byte, error) {
 }
 
 // inheritedView classifies an untracked entry retained from the folder. Its
-// type and marker files are the folder's, but its ignore files are REV's.
+// type and marker files are the folder's, but its ignore files are REV's, except
+// where REV tracks none. The folder's then applies if it is itself ignored, by
+// its own rules or any above it, as Husky's "*" is.
 type inheritedView struct {
 	source.Dir
 	revision *revisionView
+	excludes *git.Ignore       // the repository's, under no .gitignore
+	judged   map[string][]byte // folder ignore files: nested ones ask for each above
 }
 
-func (v inheritedView) ReadFile(p string) ([]byte, error) { return v.revision.ReadFile(p) }
+func (v inheritedView) ReadFile(p string) ([]byte, error) {
+	if v.revision.tracked(p) {
+		return v.revision.ReadFile(p)
+	}
+	if data, ok := v.judged[p]; ok {
+		return data, nil
+	}
+	info, err := v.Dir.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, os.ErrNotExist // git does not follow a symlinked .gitignore
+	}
+	data, err := v.Dir.ReadFile(p)
+	if err != nil {
+		return nil, os.ErrNotExist // git skips one it cannot read
+	}
+	own := v.excludes.Fork()
+	dir := path.Dir(p)
+	if dir == "." {
+		dir = ""
+	}
+	if err := own.Ensure(dir, func(name string) ([]byte, error) {
+		if name == p {
+			return data, nil
+		}
+		return v.ReadFile(name)
+	}); err != nil {
+		return nil, err
+	}
+	// The checkout's rules are those of the ignore files it gets: any other only
+	// leaves itself out, even where one above it would keep it.
+	if !own.Ignored(p, false) {
+		data = []byte("!/.gitignore\n")
+	}
+	v.judged[p] = data
+	return data, nil
+}
 
 type revisionProjection struct {
 	hidden  map[string]int       // deciding root -> rule position
@@ -219,15 +261,19 @@ func reviseCapture(ctx context.Context, c Config, res *source.Result, revision *
 		}
 		return false
 	}
+	excludes, err := git.NewIgnore(repo)
+	if err != nil {
+		return revisionProjection{}, err
+	}
+	folder := inheritedView{Dir: source.Dir(res.Root), revision: view, excludes: excludes, judged: map[string][]byte{}}
 	ignored := func(p string, isDir bool) bool {
 		var mode os.FileMode
 		if isDir {
 			mode = os.ModeDir
 		}
-		return domains.Facts(view, p, capturedInfo{mode: mode}).Ignored()
+		return domains.Facts(folder, p, capturedInfo{mode: mode}).Ignored()
 	}
 	roots := map[string]rules.Class{}
-	folder := inheritedView{Dir: source.Dir(res.Root), revision: view}
 	matchInherited := func(p string, info os.FileInfo) rules.Class {
 		return projection.match(set, p, domains.Facts(folder, p, info))
 	}
