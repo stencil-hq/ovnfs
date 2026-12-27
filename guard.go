@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/stencil-hq/ovnfs/admin"
 )
 
 // guardGrace is how long a guardian waits for another daemon to listen on
@@ -99,8 +101,8 @@ func (cmd *guardCmd) Run(c *cli) error {
 	}
 	g := &guardian{
 		pid: cmd.PID, mount: mount, state: state, grace: guardGrace, now: time.Now, logf: logger.Printf,
-		mounted:   func() bool { return mounted(mount) },
-		accepting: func() bool { return accepting(state) },
+		mounted: func() bool { return mounted(mount) },
+		ready:   func() bool { return guardReady(state) },
 		lock: func() (io.Closer, error) {
 			return lockDaemon(state)
 		},
@@ -115,6 +117,18 @@ func (cmd *guardCmd) Run(c *cli) error {
 	return g.recover()
 }
 
+// guardReady waits through a successor's load. The admin socket is bound
+// before the state loads, but serve answers a hello only after attaching the
+// mount and starting its own guardian. A failed load drops the connection.
+func guardReady(state string) bool {
+	client, err := admin.Dial(socketPath(state), adminProtocol)
+	if err != nil {
+		return false
+	}
+	client.Close()
+	return true
+}
+
 // guardian decides what follows the exit of daemon pid serving mount from
 // state; its functions are the system calls, replaced in tests.
 type guardian struct {
@@ -124,16 +138,15 @@ type guardian struct {
 	now          func() time.Time              // the clock
 	logf         func(format string, a ...any) // the daemon log
 	mounted      func() bool                   // mount is still a mount
-	accepting    func() bool                   // a daemon listens on the admin socket
+	ready        func() bool                   // a daemon completed its hello
 	lock         func() (io.Closer, error)     // takes the start lock
 	start        func() error                  // starts a daemon and waits for its hello
 }
 
 // recover runs once the daemon has exited. A daemon that unmounted, as stop
-// and an idle exit do, needs nothing. Another daemon that listens within the
-// grace period, or once the start lock is free (restart holds it while the
-// next daemon starts), has taken over the mount. Otherwise the daemon died,
-// and recover starts the next one, which reattaches the mount, unless it
+// and an idle exit do, needs nothing. A successor found within the grace
+// period or under the start lock must finish mounting before this guardian
+// stands down. Otherwise recover starts a daemon to reattach the mount unless it
 // restarted one there less than guardRestartGap ago. It never unmounts: a
 // forced unmount can discard unflushed writes.
 func (g *guardian) recover() error {
@@ -141,7 +154,7 @@ func (g *guardian) recover() error {
 		return nil
 	}
 	for deadline := g.now().Add(g.grace); ; time.Sleep(100 * time.Millisecond) {
-		if g.accepting() {
+		if g.ready() {
 			return nil
 		}
 		if !g.now().Before(deadline) {
@@ -154,7 +167,7 @@ func (g *guardian) recover() error {
 		return err
 	}
 	defer lock.Close()
-	if !g.mounted() || g.accepting() {
+	if g.ready() || !g.mounted() {
 		return nil
 	}
 	record := filepath.Join(g.state, guardRestartFile)

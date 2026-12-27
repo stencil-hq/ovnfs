@@ -360,7 +360,7 @@ func (x *captureIndex) lookup(p string) (uint32, bool) {
 
 // pathHash is the table's hash of a path: a multiply-xor over 8-byte words
 // with a final avalanche. It is part of the file format and must not change.
-func pathHash(p string) uint64 {
+func pathHash[P string | []byte](p P) uint64 {
 	const k = 0x9e3779b97f4a7c15
 	h := uint64(len(p)) * k
 	for ; len(p) >= 8; p = p[8:] {
