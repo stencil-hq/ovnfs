@@ -118,9 +118,18 @@ func readBase(t *testing.T, b *Base, p string) string {
 	return string(data)
 }
 
-// TestOpenSourceSurvivesShrink holds both a reader and copy-up input open
-// across an in-place rewrite. Neither may publish the shorter host file.
 func TestOpenSourceSurvivesShrink(t *testing.T) {
+	testOpenSourceRewrite(t, "x")
+}
+
+func TestOpenSourceSurvivesRestoredMtime(t *testing.T) {
+	testOpenSourceRewrite(t, "host change\n")
+}
+
+// Hold both a reader and copy-up input open across an in-place rewrite.
+// Neither may publish a short read or new bytes, even with the old mtime.
+func testOpenSourceRewrite(t *testing.T, replacement string) {
+	t.Helper()
 	const original = "fork source\n"
 	repo, dir := repository(t)
 	b, _ := createTestBase(t, repo, nil)
@@ -140,7 +149,17 @@ func TestOpenSourceSurvivesShrink(t *testing.T) {
 	if _, err := io.ReadFull(reader, buf[:]); err != nil || string(buf[:]) != original[:4] {
 		t.Fatalf("initial read = %q, %v", buf, err)
 	}
-	writeTestFile(t, filepath.Join(dir, "source.txt"), "x")
+	name := filepath.Join(dir, "source.txt")
+	before, err := os.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, name, replacement)
+	if len(replacement) == len(original) {
+		if err := os.Chtimes(name, before.ModTime(), before.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if n, err := reader.ReadAt(buf[:], 0); err != nil || n != len(buf) || string(buf[:]) != original[:4] {
 		t.Fatalf("read after rewrite = %q (%d), %v", buf, n, err)
 	}

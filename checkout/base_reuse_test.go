@@ -57,6 +57,81 @@ func TestBaseReuseFolderAndRestart(t *testing.T) {
 	}
 }
 
+// Folder edits that leave the inode, size and mtime alone must reach neither
+// a running checkout nor one reopened from the same capture.
+func TestSourceIsolationAfterFolderEdits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not retain Unix permissions")
+	}
+	f := newFixture(t)
+	dir := folder(t, map[string]string{"src/run.sh": "echo hi\n", "conf": "version = 1\n"})
+	script, conf := filepath.Join(dir, "src/run.sh"), filepath.Join(dir, "conf")
+	if err := os.Chmod(script, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.newCheckout(dir, "old")
+	if got := f.read("old", "conf"); got != "version = 1\n" {
+		t.Fatalf("initial read = %q", got)
+	}
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, conf, "version = 2\n")
+	if err := os.Chtimes(conf, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func() {
+		t.Helper()
+		if got := f.read("old", "conf"); got != "version = 1\n" {
+			t.Errorf("previously read file = %q", got)
+		}
+		var s Session
+		if err := f.reg.Enter("old", &s); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Done()
+		if info, err := s.FS.Lstat("src/run.sh"); err != nil || info.Mode().Perm() != 0o640 {
+			t.Errorf("script stat = %v, %v", info, err)
+		}
+		if list, err := s.FS.ReadDir("src"); err != nil || len(list) != 1 || list[0].Mode().Perm() != 0o640 {
+			t.Errorf("script listing = %v, %v", list, err)
+		}
+	}
+	check()
+	if err := f.reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	check()
+
+	var s Session
+	if err := f.reg.Enter("old", &s); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Done()
+	for _, p := range []string{"conf", "src/run.sh"} {
+		file, err := s.FS.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = file.Write([]byte("# mine\n"))
+		if closeErr := file.Close(); err != nil || closeErr != nil {
+			t.Fatalf("append %s: %v, close: %v", p, err, closeErr)
+		}
+	}
+	if got := f.read("old", "conf"); got != "version = 1\n# mine\n" {
+		t.Errorf("copied up content = %q", got)
+	}
+	if info, err := s.FS.Lstat("src/run.sh"); err != nil || info.Mode().Perm() != 0o640 {
+		t.Errorf("copied up stat = %v, %v", info, err)
+	}
+}
+
 func TestBaseReuseInvalidatesCapturedMetadata(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -70,6 +145,17 @@ func TestBaseReuseInvalidatesCapturedMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			write(t, name, "changed!\n")
+			if err := os.Chtimes(name, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"change time only", func(t *testing.T, dir string) {
+			name := filepath.Join(dir, "nested/file")
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, name, "original\n")
 			if err := os.Chtimes(name, info.ModTime(), info.ModTime()); err != nil {
 				t.Fatal(err)
 			}

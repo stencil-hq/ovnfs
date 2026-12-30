@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -124,7 +125,8 @@ func indexClean(e git.IndexEntry, info os.FileInfo, key fileKey, mode uint32, in
 	if e.Inode != 0 && e.Inode != uint32(key.ino) {
 		return false
 	}
-	return sameTime(e.Mtime, info.ModTime()) && (key.ctime == 0 || sameTime(e.Ctime, time.Unix(0, key.ctime)))
+	// Git for Windows puts creation time, not NTFS change time, in e.Ctime.
+	return sameTime(e.Mtime, info.ModTime()) && (runtime.GOOS == "windows" || key.ctime == 0 || sameTime(e.Ctime, time.Unix(0, key.ctime)))
 }
 
 // sameTime compares index times, which may lack nanoseconds.

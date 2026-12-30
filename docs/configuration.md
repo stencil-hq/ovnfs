@@ -115,11 +115,12 @@ Opening a folder classifies every path into one of four classes:
 | `hidden` | absent | — | absent |
 
 Nothing is copied to make the source view. A source file is the folder's own
-file while its size, mtime and inode still match the capture, and its
-captured content (from the store or the repository's objects) once they do
-not; a file the user adds later stays out. If the folder truncates the file
-after a checkout reader opened it, the reader continues at the same offset
-in the captured content. Copy-up uses the same check.
+file while its size, mtime, change time and inode still match the capture.
+A `chmod` in the folder or an edit that restores the mtime leaves the
+checkout showing the captured permissions and content (from the store or
+the repository's objects). A reader that already opened the file continues
+at the same offset in the captured content. Copy-up uses the same check.
+A file the user adds later stays out.
 
 **Local** paths (ignored files, secrets such as `.env`, files over 100 MB)
 are **virtual by default** (`local: virtual`): nothing is copied or

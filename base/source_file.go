@@ -3,23 +3,26 @@ package base
 import (
 	"io"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 
 	"github.com/stencil-hq/ovnfs/internal/clone"
+	"github.com/stencil-hq/ovnfs/internal/search/fsys"
 	"github.com/stencil-hq/ovnfs/overlay"
 )
 
-// sourceFile reads a captured source inode directly until its size or mtime
+// sourceFile reads a captured source inode directly until its size, mtime or ctime
 // no longer matches. Validate after the read, not just on open: a truncate
 // between those calls must not publish an early EOF or newly written bytes.
 // The first mismatch switches this handle to the captured content, keeping
 // its logical position independent of both backing descriptors.
 type sourceFile struct {
-	b    *Base
-	path string
-	node uint32
-	info os.FileInfo // open-time stat, matching the capture
+	b     *Base
+	path  string
+	node  uint32
+	info  os.FileInfo // lookup stat, matching the capture
+	ctime int64
 
 	mu       sync.Mutex
 	host     *os.File
@@ -30,7 +33,24 @@ type sourceFile struct {
 // intact checks the open inode (not the path, which may name another one).
 func (f *sourceFile) intact() bool {
 	info, err := f.host.Stat()
-	return err == nil && info.Size() == f.info.Size() && info.ModTime().Equal(f.info.ModTime())
+	return err == nil && f.matches(info)
+}
+
+// matches checks the descriptor's stat data both at open and after I/O.
+// Unix already returned the change time in Stat; on Windows only the
+// handle can answer it without looking the name up again.
+func (f *sourceFile) matches(info os.FileInfo) bool {
+	if info.Size() != f.info.Size() || !info.ModTime().Equal(f.info.ModTime()) {
+		return false
+	}
+	var changed int64
+	var err error
+	if runtime.GOOS == "windows" {
+		changed, err = fsys.FileChangeTime(f.host)
+	} else {
+		changed, err = fsys.ChangeTime("", info)
+	}
+	return err == nil && changed == f.ctime
 }
 
 // useCapture replaces the host file after it changed. The caller holds mu.

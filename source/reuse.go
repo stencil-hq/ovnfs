@@ -74,6 +74,9 @@ func (e *reuseHash) stat(p string, class rules.Class, info os.FileInfo, key file
 	e.int(uint64(info.ModTime().UnixNano()))
 	e.int(uint64(info.Size()))
 	e.int(key.ino)
+	if !info.IsDir() {
+		e.int(uint64(key.ctime))
+	}
 }
 
 // ReuseKey identifies an ordinary capture, or returns empty when safe reuse

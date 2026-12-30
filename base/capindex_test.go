@@ -2,6 +2,7 @@ package base
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"math"
 	"os"
@@ -39,7 +40,7 @@ func indexFixture() *source.Result {
 			"b/d/e":   {Mode: store.ModeFile, ID: id("6")},
 		},
 		Info: map[string]source.Info{
-			"a":           {Mtime: time.Unix(1700000000, 5).UTC(), Size: 3, Ino: 7},
+			"a":           {Mtime: time.Unix(1700000000, 5).UTC(), Size: 3, Ino: 7, Ctime: 1700000000123456789, Perm: 0o640},
 			"a.c":         {Mtime: time.Unix(0, 0).UTC(), Size: 1},
 			"b/c":         {Size: 9},
 			"local/x/env": {Mtime: time.Unix(1, 2).UTC(), Size: 4, Ino: 1},
@@ -80,7 +81,7 @@ func TestCaptureIndexServesCapture(t *testing.T) {
 	}
 	for p, want := range res.Info {
 		got, ok := b.Info(p)
-		if !ok || !got.Mtime.Equal(want.Mtime) || got.Mtime.IsZero() != want.Mtime.IsZero() || got.Size != want.Size || got.Ino != want.Ino {
+		if !ok || got != want {
 			t.Errorf("info %q = %+v %v, want %+v", p, got, ok, want)
 		}
 	}
@@ -139,6 +140,53 @@ func TestCaptureIndexServesCapture(t *testing.T) {
 		if _, root, class := b.find(p); root != want.root || class != want.class {
 			t.Errorf("find(%q) = %q %q, want %q %q", p, root, class, want.root, want.class)
 		}
+	}
+}
+
+// TestCaptureIndexV3 opens the previous layout, which has no change times.
+// Even a folder file with matching inode, mtime and size cannot be trusted.
+func TestCaptureIndexV3(t *testing.T) {
+	repo, dir := repository(t)
+	b, c := createTestBase(t, repo, nil)
+	data, err := os.ReadFile(filepath.Join(c.StateDir, captureIndexFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Drop the new fields from each record and move the following sections.
+	le := binary.LittleEndian
+	count := int(le.Uint32(data[16:]))
+	start := headerSize + count*nodeSize
+	old := data[:start]
+	for i := range count {
+		at := start + i*attrSize
+		old = append(old, data[at:at+attrSizeV3]...)
+	}
+	old = append(old, data[start+count*attrSize:]...)
+	copy(old, captureMagicV3)
+	for _, at := range []int{24, 40} {
+		le.PutUint64(old[at:], le.Uint64(old[at:])-uint64(len(data)-len(old)))
+	}
+	// Do not replace a file the base still has mapped.
+	c.StateDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(c.StateDir, captureIndexFile), old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(c, b.Meta())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	info, ok := reopened.Info("source.txt")
+	if !ok || info.Ctime != 0 {
+		t.Fatalf("old stat data = %+v, %v", info, ok)
+	}
+	name := filepath.Join(dir, "source.txt")
+	writeTestFile(t, name, "host change\n")
+	if err := os.Chtimes(name, info.Mtime, info.Mtime); err != nil {
+		t.Fatal(err)
+	}
+	if got := readBase(t, reopened, "source.txt"); got != "fork source\n" {
+		t.Fatalf("old capture reads %q", got)
 	}
 }
 
