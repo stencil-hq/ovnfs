@@ -3,12 +3,74 @@
 package base
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func fileToSum(t testing.TB, data []byte) (*os.File, heldEntry) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, heldEntryOfOrZero(info)
+}
+
+// Walks and readers can sum different files at once, including a final
+// short read after a full buffer. Each descriptor must stay at its offset.
+func TestSumOfConcurrentFiles(t *testing.T) {
+	var wg sync.WaitGroup
+	for i, size := range []int{1<<20 + 17, 1 << 20, 1024, 0} {
+		data := bytes.Repeat([]byte{byte(i + 1)}, size)
+		f, e := fileToSum(t, data)
+		whole := sha256.Sum256(data)
+		want := [sumSize]byte(whole[:sumSize])
+		wg.Go(func() {
+			for range 8 {
+				if got, err := sumOf(f, e); err != nil || got != want {
+					t.Errorf("sum of %d bytes = %x, %v; want %x", size, got, err, want)
+					return
+				}
+			}
+			if off, err := f.Seek(0, io.SeekCurrent); err != nil || off != int64(size) {
+				t.Errorf("offset after sum = %d, %v; want %d", off, err, size)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkSumOf(b *testing.B) {
+	for _, size := range []int{1024, 1 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			f, e := fileToSum(b, make([]byte, size))
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				if _, err := sumOf(f, e); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 // TestWalkPassesSpecialFiles walks a cache root holding a FIFO, and a symlink
 // to one, to its end: an entry that is no regular file has no bytes to sum,

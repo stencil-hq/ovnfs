@@ -65,6 +65,9 @@ func (e heldEntry) same(o heldEntry) bool {
 	return e.ino == o.ino && e.typ == o.typ && e.size == o.size && e.mtime == o.mtime
 }
 
+// sumBuffers lets walks and concurrent rechecks reuse a copy buffer per active read.
+var sumBuffers = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
+
 // sumOf returns the sum of the bytes of the open file, read from its start
 // without moving its offset: a reader of the descriptor keeps its place.
 // It fails when the file is not the entry e when read, or changes while it is
@@ -83,8 +86,10 @@ func sumOf(file *os.File, e heldEntry) ([sumSize]byte, error) {
 	if err != nil || !ok || !now.same(e) {
 		return sum, fs.ErrInvalid
 	}
+	buf := sumBuffers.Get().(*[]byte)
+	defer sumBuffers.Put(buf)
 	h := sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(file, 0, math.MaxInt64)); err != nil {
+	if _, err := io.CopyBuffer(h, io.NewSectionReader(file, 0, math.MaxInt64), *buf); err != nil {
 		return sum, err
 	}
 	if after, err := fsys.FileChangeTime(file); err != nil || after != before {
