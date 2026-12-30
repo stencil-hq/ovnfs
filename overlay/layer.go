@@ -3,6 +3,7 @@ package overlay
 import (
 	"fmt"
 	"io/fs"
+	"iter"
 	"maps"
 	"os"
 	"path"
@@ -121,7 +122,7 @@ type Layer struct {
 
 	shadowed []string // a live upper's names whose deletion marker a crash left beside their data, see [FS.loadIndex]
 
-	locating sync.Once             // builds byID and moreIDs on the index's first [Layer.locate]
+	locating sync.Once             // builds byID and moreIDs on the index's first [Layer.names]
 	byID     map[ident.ID]string   // a path of each identity
 	moreIDs  map[ident.ID][]string // further hard-link paths of identities in byID
 }
@@ -299,21 +300,21 @@ func (l *Layer) Walk(fn func(p string, e Entry) error) error {
 	return visit("")
 }
 
-// locate returns a path of the layer's entry with identity id that visible
-// accepts: the overlay shows it there. The index of identities is built on
-// first use and kept as long as the index itself.
-func (l *Layer) locate(id ident.ID, visible func(string) bool) (string, bool) {
-	v := l.view()
-	v.locating.Do(v.indexIDs)
-	if p, ok := v.byID[id]; ok && visible(p) {
-		return p, true
-	}
-	for _, p := range v.moreIDs[id] {
-		if visible(p) {
-			return p, true
+// names yields the layer's paths for id. The index of identities is built
+// on first use and kept as long as the index itself.
+func (l *Layer) names(id ident.ID) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		v := l.view()
+		v.locating.Do(v.indexIDs)
+		if p, ok := v.byID[id]; ok && !yield(p) {
+			return
+		}
+		for _, p := range v.moreIDs[id] {
+			if !yield(p) {
+				return
+			}
 		}
 	}
-	return "", false
 }
 
 // indexIDs maps the identities of the entries of an index that no longer changes.

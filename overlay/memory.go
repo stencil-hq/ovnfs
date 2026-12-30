@@ -495,10 +495,16 @@ func (f *FS) addMem(p string, mode os.FileMode, mtime time.Time, data []byte, id
 	return m
 }
 
-// copyUpMem copies a small immutable regular file into memory, reporting false
+// copyUpMem copies an immutable regular file into memory, reporting false
 // when it must be copied to disk instead (too large, or no budget).
-func (f *FS) copyUpMem(s source, p string, info os.FileInfo) (bool, error) {
-	if f.mem == nil || !info.Mode().IsRegular() || info.Size() > f.mem.fileMax {
+func (f *FS) copyUpMem(s source, p string, info os.FileInfo, truncate bool) (bool, error) {
+	if f.mem == nil || !info.Mode().IsRegular() {
+		return false, nil
+	}
+	if truncate {
+		return f.addMem(p, info.Mode().Perm(), time.Now(), nil, f.inherit(s, p, info)) != nil, nil
+	}
+	if info.Size() > f.mem.fileMax {
 		return false, nil
 	}
 	var data []byte
@@ -710,6 +716,13 @@ func (f *FS) unname(m *memFile, p string) {
 // linkMem gives memory file m the new name dst, in an upper directory, in
 // the index alone: its inode reaches disk when it spills.
 func (f *FS) linkMem(m *memFile, dst string) error {
+	f.addMemAlias(m, dst)
+	return f.touchDir(parent(dst), false)
+}
+
+// addMemAlias indexes another name of m without changing its directory's
+// time: copying up an existing link is not a directory change.
+func (f *FS) addMemAlias(m *memFile, dst string) {
 	if m.others == nil {
 		m.others = make(map[string]bool)
 	}
@@ -720,7 +733,6 @@ func (f *FS) linkMem(m *memFile, dst string) error {
 	info := m.info(path.Base(dst))
 	f.index.set(dst, Entry{Kind: KindFile, Info: info})
 	f.register(dst, info)
-	return f.touchDir(parent(dst), false)
 }
 
 // linkedBefore reports whether link error err only says that to is from

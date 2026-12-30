@@ -170,8 +170,8 @@ func buildLevel(t *testing.T, level map[string]lowerEntry) string {
 // levels: whiteouts hide names, opaque directories hide everything below
 // them, a directory over a directory merges, anything else replaces. A
 // visible directory is the topmost level's, so each level's directory is a
-// node of its own. Hard links of a frozen layer (layer true) are shared.
-func (m *model) applyLevel(level map[string]lowerEntry, layer bool) {
+// node of its own. Hard links of a frozen layer share a node.
+func (m *model) applyLevel(level map[string]lowerEntry) {
 	made := make(map[string]*mNode)
 	for _, p := range sortedEntries(level) {
 		e := level[p]
@@ -204,7 +204,6 @@ func (m *model) applyLevel(level map[string]lowerEntry, layer bool) {
 		case "hard":
 			n = made[e.data]
 			n.names++
-			n.shared = layer
 		}
 		n.mtime, n.lower = past, true
 		dir.kids[name] = n
@@ -234,7 +233,7 @@ func newModelStack(t *testing.T, ids *atomic.Int64, levels ...map[string]lowerEn
 	for i, level := range levels {
 		dir := buildLevel(t, level)
 		s.dirs = append(s.dirs, dir)
-		s.m.applyLevel(level, i > 0)
+		s.m.applyLevel(level)
 		if i == 0 {
 			s.bottom = dirBottom{dir}
 			continue
@@ -1460,8 +1459,7 @@ func historyTail() int {
 }
 
 // TestModelDeniedOpenKeepsIdentity: a refused write-open of one name of a
-// frozen, read-only hard link changes nothing, so the name keeps its
-// identity (it is not copied up apart from its other name).
+// frozen, read-only hard link changes nothing, not even its backing.
 func TestModelDeniedOpenKeepsIdentity(t *testing.T) {
 	skipModelOnWindows(t)
 	if os.Geteuid() == 0 {
@@ -1479,6 +1477,9 @@ func TestModelDeniedOpenKeepsIdentity(t *testing.T) {
 		}
 		if after := idOf(t, f, "a"); after != before {
 			t.Fatalf("the refused open changed a's identity from %#x to %#x", before, after)
+		}
+		if _, upper := f.UpperFile("a"); upper {
+			t.Fatal("the refused open copied up the frozen file")
 		}
 	})
 }

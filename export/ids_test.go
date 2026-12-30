@@ -6,8 +6,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -91,6 +94,123 @@ func TestIDSurvivesCopyUpAndRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolves(t, nodes, fresh, "app/renamed/new")
+}
+
+// checkHardLinks reads each name independently: a successful read by id
+// alone could be finding just one of two files that claim the same id.
+func checkHardLinks(t *testing.T, nodes *exportfs.Nodes, co string, id uint64, want string) {
+	t.Helper()
+	for _, name := range []string{co + "/a", co + "/b"} {
+		if got := nodes.ID(name); got != id || got == 0 {
+			t.Fatalf("%s id = %#x, want %#x", name, got, id)
+		}
+		h, err := nodes.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(h)
+		if err := errors.Join(err, h.Close()); err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v; want %q", name, data, err, want)
+		}
+	}
+}
+
+// TestSnapshotHardLinkID exercises the truncating open by inode used by
+// FUSE and the NFS handle already handed out before a completed snapshot.
+func TestSnapshotHardLinkID(t *testing.T) {
+	f := newStackWithMemory(t, map[string]string{"marker": "control"}, nil)
+	f.create(t, "app")
+	nodes := f.export.Nodes()
+	c := nfstest.Start(t, f.export.NFS())
+	old := nfsCreate(t, c, lookup(t, c, "app"), "a", "seed")
+	if err := nodes.Link("app/a", "app/b"); err != nil {
+		t.Fatal(err)
+	}
+	id := nodes.ID("app/b")
+	checkHardLinks(t, nodes, "app", id, "seed")
+	snap, err := f.reg.Snap(t.Context(), api.SnapArgs{Checkout: "app", Wait: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup(t, c, "app/b") // cache the second name for the shared id
+	h, _, _, err := nodes.OpenID(id, os.O_WRONLY|os.O_TRUNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.Write([]byte("changed"))
+	if err := errors.Join(err, h.Close()); err != nil {
+		t.Fatal(err)
+	}
+	checkHardLinks(t, nodes, "app", id, "changed")
+	nfsRead(t, c, old, "changed")
+	if _, err := f.reg.New(t.Context(), api.NewArgs{Snapshot: snap.Snapshot.ID, Name: "frozen"}); err != nil {
+		t.Fatal(err)
+	}
+	checkHardLinks(t, nodes, "frozen", nodes.ID("frozen/a"), "seed")
+
+	if err := nodes.Remove("app/b"); err != nil {
+		t.Fatal(err)
+	}
+	resolves(t, nodes, id, "app/a")
+	nfsRead(t, c, old, "changed")
+	if err := nodes.Remove("app/a"); err != nil {
+		t.Fatal(err)
+	}
+	replacement := nfsCreate(t, c, lookup(t, c, "app"), "b", "replacement")
+	if h, _, _, err := nodes.OpenID(id, os.O_WRONLY|os.O_TRUNC); !errors.Is(err, syscall.ESTALE) {
+		if h != nil {
+			h.Close()
+		}
+		t.Fatalf("open by removed id: %v, want ESTALE", err)
+	}
+	_, status, err := c.GetAttr(old)
+	nfsStatus(t, status, nfstest.Stale, err)
+	nfsRead(t, c, replacement, "replacement")
+}
+
+// TestForkHardLinkHandles writes from a retained parent descriptor and
+// truncates through the child's NFS handle, without changing the fork point.
+func TestForkHardLinkHandles(t *testing.T) {
+	f := newStack(t, map[string]string{"marker": "control"})
+	f.create(t, "parent")
+	nodes := f.export.Nodes()
+	h, err := nodes.Create("parent/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if _, err := h.Write([]byte("seed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodes.Link("parent/a", "parent/b"); err != nil {
+		t.Fatal(err)
+	}
+	parent := nodes.ID("parent/b")
+	fork, err := f.reg.Fork(t.Context(), api.ForkArgs{Checkout: "parent", Name: "child"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := nodes.ID("child/b")
+	if child == parent {
+		t.Fatal("fork reused the parent checkout's file id")
+	}
+	if _, err := h.Write([]byte("+")); err != nil {
+		t.Fatalf("write through pre-fork descriptor: %v", err)
+	}
+	checkHardLinks(t, nodes, "parent", parent, "seed+")
+	checkHardLinks(t, nodes, "child", child, "seed")
+	c := nfstest.Start(t, f.export.NFS())
+	b := lookup(t, c, "child/b")
+	_, status, err := c.SetSize(b, 0)
+	nfsStatus(t, status, nfstest.OK, err)
+	checkHardLinks(t, nodes, "child", child, "")
+	nfsWrite(t, c, b, "changed")
+	checkHardLinks(t, nodes, "child", child, "changed")
+	checkHardLinks(t, nodes, "parent", parent, "seed+")
+	if _, err := f.reg.New(t.Context(), api.NewArgs{Snapshot: fork.Snapshot.ID, Name: "frozen"}); err != nil {
+		t.Fatal(err)
+	}
+	checkHardLinks(t, nodes, "frozen", nodes.ID("frozen/b"), "seed")
 }
 
 // TestIDsDifferAcrossCheckouts gives the same base file in two checkouts two

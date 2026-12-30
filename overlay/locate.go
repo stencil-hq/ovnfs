@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"syscall"
 	"time"
 
@@ -130,11 +131,41 @@ func (f *FS) locate(id ident.ID) (string, bool) {
 // locateLayers finds a visible holder of id in the frozen layers.
 func (f *FS) locateLayers(id ident.ID) (string, bool) {
 	for i, l := range f.layers {
-		if q, ok := l.locate(id, func(q string) bool { return f.shows(f.above(i, q), id) }); ok {
-			return f.above(i, q), true
+		for q := range l.names(id) {
+			if p := f.above(i, q); f.shows(p, id) {
+				return p, true
+			}
 		}
 	}
 	return "", false
+}
+
+// frozenAliases returns the other visible names of a frozen regular file.
+// Only names still served by the same layer belong to the group: a redirect
+// may have moved them, a whiteout hidden them or a newer entry replaced them.
+// The caller holds f.mu with the upper index loaded.
+func (f *FS) frozenAliases(s source, info os.FileInfo) []string {
+	if s.layer == nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	// Skip the identity index for single-link files where the native stat
+	// gives a link count. On Windows the layer's index alone knows the group.
+	if _, ok := nativeKey(info); ok && hardLinks(info) < 2 {
+		return nil
+	}
+	id, _ := ident.Of(info)
+	i := slices.Index(f.layers, s.layer)
+	var aliases []string
+	for q := range s.layer.names(id) {
+		if q == s.path {
+			continue
+		}
+		p := f.above(i, q)
+		if cur, _, err := f.lookup(p); err == nil && cur.layer == s.layer && cur.path == q {
+			aliases = append(aliases, p)
+		}
+	}
+	return aliases
 }
 
 // locateUpper finds id in the upper's index, if loaded. The caller holds f.mu.

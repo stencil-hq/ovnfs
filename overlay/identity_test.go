@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -268,28 +269,130 @@ func TestLegacyManifestIdentities(t *testing.T) {
 	}
 }
 
-// TestHardLinkCopyLeavesIdentity checks that copying up one name of a hard
-// link of a frozen layer file gives the copy its own identity, which the
-// other name keeps.
-func TestHardLinkCopyLeavesIdentity(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows file information has no link count")
+// TestFrozenHardLinks copies up only the surviving names of a frozen file,
+// including a name below a directory redirected through two levels.
+func TestFrozenHardLinks(t *testing.T) {
+	memories(t, func(t *testing.T, mem func() *Memory) {
+		src := tree(t, map[string]string{"a": "seed", "dir/": ""})
+		for _, q := range []string{"dir/b", "gone", "replaced"} {
+			must(t, os.Link(filepath.Join(src, "a"), filepath.Join(src, q)))
+		}
+		l, err := IndexLayer(src)
+		must(t, err)
+		f, err := New(t.TempDir(), []*Layer{l}, nil, mem())
+		must(t, err)
+		id := idOf(t, f, "a")
+		must(t, f.Remove("gone"))
+		must(t, f.Rename("dir", "moved"))
+		must(t, f.Flush())
+		stack := []*Layer{freezeForTest(t, f), l}
+		upper := t.TempDir()
+		f, err = New(upper, stack, nil, mem())
+		must(t, err)
+		must(t, f.Rename("moved", "again"))
+		must(t, f.Remove("replaced"))
+		write(t, f, "replaced", "new", os.O_WRONLY|os.O_CREATE)
+		before, err := f.Lstat("again")
+		must(t, err)
+		write(t, f, "a", "+", os.O_WRONLY|os.O_APPEND)
+		check := func(f *FS) {
+			t.Helper()
+			for _, p := range []string{"a", "again/b"} {
+				info, err := f.Lstat(p)
+				must(t, err)
+				if got := idOf(t, f, p); got != id || read(t, f, p) != "seed+" {
+					t.Fatalf("%s did not keep the shared identity and data: id %#x, want %#x", p, got, id)
+				}
+				if runtime.GOOS != "windows" && hardLinks(info) != 2 {
+					t.Fatalf("%s has %d links, want 2", p, hardLinks(info))
+				}
+			}
+			after, err := f.Lstat("again")
+			must(t, err)
+			if !after.ModTime().Equal(before.ModTime()) {
+				t.Fatal("copy-up changed the alias directory's time")
+			}
+			assertGone(t, f, "gone")
+			assertGone(t, f, "dir/b")
+			assertGone(t, f, "moved/b")
+			if got := read(t, f, "replaced"); got != "new" || idOf(t, f, "replaced") == id {
+				t.Fatalf("copy-up overwrote an unrelated replacement: %q", got)
+			}
+		}
+		check(f)
+		must(t, f.Flush())
+		f, err = New(upper, stack, nil, nil)
+		must(t, err)
+		check(f)
+		must(t, f.Remove("a"))
+		assertLocated(t, f, id, "again/b", true)
+		must(t, f.Remove("again/b"))
+		assertLocated(t, f, id, "", false)
+		for _, q := range []string{"a", "dir/b"} {
+			if data, err := l.ReadFile(q); err != nil || string(data) != "seed" {
+				t.Fatalf("frozen %s = %q, %v", q, data, err)
+			}
+		}
+	})
+}
+
+// TestFrozenHardLinkLastName checks that a stale frozen link count cannot
+// cost the last visible name its identity, even on a truncating open.
+func TestFrozenHardLinkLastName(t *testing.T) {
+	memories(t, func(t *testing.T, mem func() *Memory) {
+		src := tree(t, map[string]string{"a": "seed"})
+		must(t, os.Link(filepath.Join(src, "a"), filepath.Join(src, "b")))
+		l, err := IndexLayer(src)
+		must(t, err)
+		blobs := memBlobs{"file": []byte("seed")}
+		must(t, l.Store(map[string]string{"a": "file", "b": "file"}, "tree", blobs))
+		l, err = OpenLayer(src, blobs)
+		must(t, err)
+		f, err := New(t.TempDir(), []*Layer{l}, nil, mem())
+		must(t, err)
+		id := idOf(t, f, "a")
+		must(t, f.Remove("a"))
+		write(t, f, "b", "changed", os.O_WRONLY|os.O_TRUNC)
+		assertGone(t, f, "a")
+		assertLocated(t, f, id, "b", true)
+		if got := read(t, f, "b"); got != "changed" {
+			t.Fatalf("b reads %q", got)
+		}
+		must(t, f.Flush())
+	})
+}
+
+// TestFrozenHardLinkCopyFailure prevents an unsuccessful truncating open
+// from leaving an empty alias on disk that would shadow the frozen file.
+func TestFrozenHardLinkCopyFailure(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires POSIX directory write checks")
 	}
-	src := tree(t, map[string]string{"a": "a"})
-	must(t, os.Link(filepath.Join(src, "a"), filepath.Join(src, "b")))
+	src := tree(t, map[string]string{"locked/a": "seed"})
+	must(t, os.Link(filepath.Join(src, "locked/a"), filepath.Join(src, "b")))
 	l, err := IndexLayer(src)
 	must(t, err)
-	f, err := New(filepath.Join(t.TempDir(), "upper"), []*Layer{l}, nil, nil)
+	upper := t.TempDir()
+	f, err := New(upper, []*Layer{l}, nil, nil)
 	must(t, err)
-	shared := idOf(t, f, "b")
-	write(t, f, "a", "+", os.O_WRONLY|os.O_APPEND)
-	if id := idOf(t, f, "a"); id == shared {
-		t.Fatal("the copy kept the identity its hard link still has")
+	id := idOf(t, f, "b")
+	must(t, f.Chmod("locked", 0o555))
+	if h, err := f.OpenFile("locked/a", os.O_WRONLY|os.O_TRUNC, 0); !errors.Is(err, os.ErrPermission) {
+		if h != nil {
+			h.Close()
+		}
+		t.Fatalf("open in a read-only directory: %v, want permission denied", err)
 	}
-	if id := idOf(t, f, "b"); id != shared {
-		t.Fatalf("b has identity %#x, had %#x", id, shared)
+	must(t, f.Chmod("locked", 0o755))
+	f, err = New(upper, []*Layer{l}, nil, nil)
+	must(t, err)
+	if got := read(t, f, "b"); got != "seed" {
+		t.Fatalf("failed truncate left b reading %q", got)
 	}
-	assertLocated(t, f, shared, "b", true)
+	write(t, f, "locked/a", "retry", os.O_WRONLY|os.O_TRUNC)
+	if got := read(t, f, "b"); got != "retry" || idOf(t, f, "b") != id {
+		t.Fatalf("b after retry = %q, want retry under the original id", got)
+	}
 }
 
 func TestRenameOverSplitBottomHardlink(t *testing.T) {
