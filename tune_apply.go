@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/stencil-hq/ovnfs/api"
 	"github.com/stencil-hq/ovnfs/manifest"
 )
 
@@ -83,18 +82,12 @@ func applyTune(c *cli, home string, before map[string][]string, chosen tuneConfi
 		return err
 	}
 	defer lock.Close()
-	if accepting(c.state) {
-		connection, err := client.client()
-		if err != nil {
-			return err
-		}
-		keep := slices.Contains(connection.Welcome().Features, "stop.keep_mount")
-		if _, err := stopDaemon(client, api.StopArgs{KeepMount: keep}); err != nil {
-			return err
-		}
+	listener, err := stopForRestart(client, chosen.Proto == "nfs")
+	if err != nil {
+		return err
 	}
 	overrides := []string{"--proto", chosen.Proto, "--memory", chosen.Memory.String(), "--nfs-io-size", chosen.NFSIOSize.String()}
-	connection, _, err := spawnDaemon(ctx, c.state, c.mount, overrides)
+	connection, _, err := spawnDaemon(ctx, c.state, c.mount, overrides, listener)
 	if err != nil {
 		return fmt.Errorf("tune: activation failed; configuration unchanged: %w", err)
 	}
