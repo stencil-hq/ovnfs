@@ -97,10 +97,13 @@ type branchUpdate struct {
 }
 
 // FetchBranch fetches a checkout's commits from its private git directory into
-// r's branch, as `git fetch <gitdir> HEAD:refs/heads/<branch>` would, running
-// git for the fetch when it is installed. When the branch is checked out in r,
-// only its index advances with it, and only where nothing is staged; the work
-// tree is never touched.
+// r's branch. For a branch that is not checked out, it runs `git fetch <gitdir>
+// HEAD:refs/heads/<branch>` when git is installed and the repository is not a
+// partial clone; a failed fetch retries through fetchBranchRef, which accepts
+// replacing a tip last written from the same checkout (amend or rebase) and
+// otherwise returns the force-fetch recovery command. When the branch is
+// checked out in r, only its index advances with it, and only where nothing is
+// staged; the work tree is never touched.
 func (r *Repo) FetchBranch(ctx context.Context, gitdir, branch string, dryRun bool) (string, []BranchChange, error) {
 	return r.fetchBranch(ctx, gitdir, branch, "", "", dryRun)
 }
@@ -143,7 +146,18 @@ func (r *Repo) fetchBranch(ctx context.Context, gitdir, branch, before, want str
 			return r.fetchBranchRef(ctx, src, gitdir, ref)
 		}
 		if err := r.runGit(ctx, program, gitRun{}, "fetch", "--no-tags", "--quiet", gitdir, "HEAD:"+ref); err != nil {
-			return "", nil, err
+			if ctx.Err() != nil {
+				return "", nil, err
+			}
+			// A branch this checkout published and then rewrote (amend, rebase)
+			// is not a foreign move. fetchBranchRef transfers without moving
+			// the ref, accepts that rewrite with a CAS update, and otherwise
+			// reports the exact recovery command.
+			commit, changes, retryErr := r.fetchBranchRef(ctx, src, gitdir, ref)
+			if retryErr != nil {
+				return "", nil, retryErr
+			}
+			return commit, changes, nil
 		}
 		tip, err := store.Resolve(ref)
 		if err != nil {
@@ -373,8 +387,10 @@ func (r *Repo) fetchBranch(ctx context.Context, gitdir, branch, before, want str
 }
 
 // fetchBranchRef stores the private git directory's HEAD commit as ref, a
-// branch not checked out here, refusing what `git fetch` refuses: a branch
-// checked out in another work tree and a non-fast-forward update.
+// branch not checked out here. It refuses a branch checked out in another work
+// tree and a non-fast-forward update from a foreign tip, but accepts replacing
+// a tip last written from the same checkout with a CAS update; otherwise the
+// error names the force-fetch recovery command.
 func (r *Repo) fetchBranchRef(ctx context.Context, src *repo.Repository, gitdir, ref string) (string, []BranchChange, error) {
 	if where, err := r.checkedOutAt(ref); err != nil {
 		return "", nil, err
@@ -405,9 +421,15 @@ func (r *Repo) fetchBranchRef(ctx context.Context, src *repo.Repository, gitdir,
 			return "", nil, err
 		}
 		if !fastForward {
-			return "", nil, fmt.Errorf("fetch %s HEAD:%s: rejected non-fast-forward update", gitdir, ref)
+			if r.branchOwnedByCheckout(ref, old, gitdir) {
+				message = "fetch " + gitdir + " HEAD:" + ref + ": forced-update"
+			} else {
+				recovery := fmt.Sprintf("git -C %s fetch --no-tags --quiet --force %s HEAD:%s", shellQuoted(r.Top), shellQuoted(gitdir), ref)
+				return "", nil, fmt.Errorf("fetch %s HEAD:%s: rejected non-fast-forward update; to replace %s with the checkout's HEAD: %s", gitdir, ref, ref, recovery)
+			}
+		} else {
+			message = "fetch " + gitdir + " HEAD:" + ref + ": fast-forward"
 		}
-		message = "fetch " + gitdir + " HEAD:" + ref + ": fast-forward"
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", nil, err
 	}
@@ -415,6 +437,33 @@ func (r *Repo) fetchBranchRef(ctx context.Context, src *repo.Repository, gitdir,
 		return "", nil, err
 	}
 	return head.ID.String(), nil, nil
+}
+
+// branchOwnedByCheckout reports whether ref's current tip was last written
+// from a checkout at gitdir, so replacing it with that checkout's rewritten
+// HEAD only updates work the same checkout published. A branch that moved
+// independently (another worker, a manual commit, main) has no such reflog
+// entry and is refused.
+func (r *Repo) branchOwnedByCheckout(ref string, old object.ID, gitdir string) bool {
+	entries, err := r.repo.Refs().Reflog(ref)
+	if err != nil {
+		return false
+	}
+	source := gitdir + " HEAD:" + ref
+	for _, entry := range entries {
+		if entry.New == old && strings.Contains(entry.Message, source) {
+			return true
+		}
+	}
+	return false
+}
+
+// shellQuoted spells a path for a copyable POSIX shell command line.
+func shellQuoted(p string) string {
+	if !strings.ContainsAny(p, " \t\n'\"$\\`&|;<>()*?[]{}~#!") {
+		return p
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }
 
 // CurrentBranch is `git symbolic-ref --quiet --short HEAD`: the branch checked

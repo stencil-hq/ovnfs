@@ -541,7 +541,9 @@ update. The commits are copied before the files are merged, and the branch
 moves last. External edits or Git commands can still invalidate the plan; a
 late ref failure leaves any merged files as uncommitted edits rather than
 advancing the branch against a different tip. `apply CHECKOUT --branch NAME`
-can create or fast-forward a branch that is not checked out, touching no file.
+can create or fast-forward a branch that is not checked out, or replace a
+branch whose tip it previously published with the checkout's rewritten
+commits, touching no file.
 
 ## Pulling the folder in: `pull`
 

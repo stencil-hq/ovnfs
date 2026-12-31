@@ -271,3 +271,76 @@ func TestFetchOtherBranchRefusals(t *testing.T) {
 		}
 	})
 }
+
+func TestFetchOtherBranchAcceptsCheckoutRewrite(t *testing.T) {
+	eachFetch(t, func(t *testing.T, fetch func(func())) {
+		r := testRepo(t)
+		gitdir, work := branchCheckout(t, r)
+		testWrite(t, filepath.Join(work, "tracked"), "agent\n")
+		testGit(t, work, "commit", "-qam", "agent")
+		var commit string
+		var err error
+		fetch(func() { commit, _, err = r.FetchBranch(context.Background(), gitdir, "card", false) })
+		if err != nil || commit != testGit(t, work, "rev-parse", "HEAD") {
+			t.Fatalf("first fetch = %s %v", commit, err)
+		}
+		published := commit
+
+		// Amend the published commit, as a worker does after review.
+		testWrite(t, filepath.Join(work, "tracked"), "agent rewritten\n")
+		testGit(t, work, "commit", "--amend", "-qam", "agent rewritten")
+		amended := testGit(t, work, "rev-parse", "HEAD")
+		if amended == published {
+			t.Fatal("amend did not rewrite the commit")
+		}
+		old, before := testGit(t, r.Top, "rev-parse", "HEAD"), indexBytes(t, r)
+		fetch(func() { commit, _, err = r.FetchBranch(context.Background(), gitdir, "card", false) })
+		if err != nil || commit != amended || testGit(t, r.Top, "rev-parse", "refs/heads/card") != amended {
+			t.Fatalf("amend fetch = %s %v, card %s", commit, err, testGit(t, r.Top, "rev-parse", "refs/heads/card"))
+		}
+		if !bytes.Equal(before, indexBytes(t, r)) || testGit(t, r.Top, "rev-parse", "HEAD") != old {
+			t.Fatal("fetching another branch changed index or HEAD")
+		}
+
+		// Rebase the published branch onto a moved main, then fetch again.
+		testGit(t, r.Top, "commit", "--allow-empty", "-qm", "main moved")
+		testGit(t, work, "fetch", r.Top, "main")
+		testGit(t, work, "rebase", "FETCH_HEAD")
+		rebased := testGit(t, work, "rev-parse", "HEAD")
+		fetch(func() { commit, _, err = r.FetchBranch(context.Background(), gitdir, "card", false) })
+		if err != nil || commit != rebased || testGit(t, r.Top, "rev-parse", "refs/heads/card") != rebased {
+			t.Fatalf("rebase fetch = %s %v, card %s", commit, err, testGit(t, r.Top, "rev-parse", "refs/heads/card"))
+		}
+		testGit(t, r.Top, "fsck", "--strict")
+	})
+}
+
+func TestFetchOtherBranchRefusesForeignTipAfterPublish(t *testing.T) {
+	eachFetch(t, func(t *testing.T, fetch func(func())) {
+		r := testRepo(t)
+		gitdir, work := branchCheckout(t, r)
+		testWrite(t, filepath.Join(work, "tracked"), "agent\n")
+		testGit(t, work, "commit", "-qam", "agent")
+		var err error
+		fetch(func() { _, _, err = r.FetchBranch(context.Background(), gitdir, "card", false) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		published := testGit(t, work, "rev-parse", "HEAD")
+		foreign := testGit(t, r.Top, "commit-tree", "-m", "foreign", "-p", published, published+"^{tree}")
+		testGit(t, r.Top, "update-ref", "refs/heads/card", foreign)
+		testWrite(t, filepath.Join(work, "tracked"), "agent rewritten\n")
+		testGit(t, work, "commit", "--amend", "-qam", "agent rewritten")
+		fetch(func() { _, _, err = r.FetchBranch(context.Background(), gitdir, "card", false) })
+		if err == nil {
+			t.Fatal("fetch overwrote a foreign branch tip")
+		}
+		if got := testGit(t, r.Top, "rev-parse", "refs/heads/card"); got != foreign {
+			t.Fatalf("card moved to %s, want %s", got, foreign)
+		}
+		recovery := "git -C " + r.Top + " fetch --no-tags --quiet --force " + gitdir + " HEAD:refs/heads/card"
+		if !strings.Contains(err.Error(), recovery) {
+			t.Fatalf("error %q does not name recovery command %q", err, recovery)
+		}
+	})
+}
