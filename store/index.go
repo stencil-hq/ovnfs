@@ -24,16 +24,16 @@ import (
 // Layout, integers little-endian:
 //
 //	0   magic "ovnfsidx"
-//	8   format version uint32 (indexVersion)
+//	8   format version uint32: indexVersion plus the format's number
 //	12  record count uint32
 //	16  covered pack count uint32
 //	20  fanout bits uint32: the leading id bits the fanout table buckets by
 //	24  CRC-32C of the records, fanout table and pack table, in that order
 //	28  4 zero bytes
-//	32  records sorted by id, idxRecord bytes each: id (20 raw bytes), pack
-//	    uint32, frame offset uint32, payload length uint32, content length
-//	    uint32, flags, 7 zero bytes, delta base id (20 raw bytes, zero unless
-//	    the frame is a delta)
+//	32  records sorted by id, idxMetadata plus twice the id width bytes each:
+//	    id (raw, 20 bytes for SHA-1, 32 for SHA-256), pack uint32, frame
+//	    offset uint32, payload length uint32, content length uint32, flags,
+//	    7 zero bytes, delta base id (as wide, zero unless the frame is a delta)
 //	    fanout table: 1<<bits uint32, entry b the number of records whose id's
 //	    leading bits are at most b
 //	    pack table: per covered pack ascending, number uint32, 4 zero bytes,
@@ -44,7 +44,7 @@ const (
 	indexMagic   = "ovnfsidx"
 	indexVersion = 1
 	indexHeader  = 32
-	idxRecord    = 64
+	idxMetadata  = 24
 	idxPack      = 16
 )
 
@@ -69,6 +69,7 @@ type idxFile struct {
 	// heap marks data as a private copy rather than a read-only mapping, so
 	// freshness updates are written to it too.
 	heap   bool
+	format Format
 	n      int
 	bits   uint
 	sum    uint32 // the header's checksum
@@ -92,18 +93,24 @@ func fanoutBits(n int) uint {
 // layoutIndex slices data, a complete index file, into its sections, checking
 // only that the header matches the length; validate checks the content.
 func layoutIndex(data []byte) (*idxFile, error) {
-	if len(data) < indexHeader || string(data[:8]) != indexMagic || binary.LittleEndian.Uint32(data[8:]) != indexVersion {
+	if len(data) < indexHeader || string(data[:8]) != indexMagic {
+		return nil, errIndex
+	}
+	version := binary.LittleEndian.Uint32(data[8:])
+	if version != indexVersion && version != indexVersion+1 {
 		return nil, errIndex
 	}
 	n := int(binary.LittleEndian.Uint32(data[12:]))
 	np := int(binary.LittleEndian.Uint32(data[16:]))
 	bits := uint(binary.LittleEndian.Uint32(data[20:]))
-	if bits < 8 || bits > 16 || binary.LittleEndian.Uint32(data[28:]) != 0 || len(data) != indexHeader+n*(idxRecord+8)+4<<bits+np*idxPack {
+	format := Format(version - indexVersion)
+	record := idxMetadata + 2*format.Size()
+	if bits < 8 || bits > 16 || binary.LittleEndian.Uint32(data[28:]) != 0 || len(data) != indexHeader+n*(record+8)+4<<bits+np*idxPack {
 		return nil, errIndex
 	}
-	x := &idxFile{n: n, bits: bits, sum: binary.LittleEndian.Uint32(data[24:])}
+	x := &idxFile{format: format, n: n, bits: bits, sum: binary.LittleEndian.Uint32(data[24:])}
 	off := indexHeader
-	x.recs, off = data[off:off+n*idxRecord], off+n*idxRecord
+	x.recs, off = data[off:off+n*record], off+n*record
 	x.fanout, off = data[off:off+4<<bits], off+4<<bits
 	x.table, off = data[off:off+np*idxPack], off+np*idxPack
 	x.fresh = data[off:]
@@ -133,9 +140,10 @@ func (x *idxFile) validate(size func(uint32) (int64, bool)) error {
 		lens[pl.n] = pl.size
 	}
 	var prev rawID
+	var zero [32]byte
 	bucket := 0
 	for i := range x.n {
-		rec := x.recs[i*idxRecord : (i+1)*idxRecord]
+		rec := x.record(i)[x.format.Size():]
 		id := x.id(i)
 		if i > 0 && bytes.Compare(prev[:], id[:]) >= 0 {
 			return errIndex
@@ -147,15 +155,15 @@ func (x *idxFile) validate(size func(uint32) (int64, bool)) error {
 			}
 		}
 		e := x.entry(i)
-		var h [frameHeader]byte
-		h[24] = e.flags
+		var h [frameHeader + 12]byte
+		h[24], h[25] = e.flags, byte(x.format)
 		binary.LittleEndian.PutUint32(h[28:], e.raw)
 		binary.LittleEndian.PutUint32(h[32:], e.stored)
 		_, _, ok := parseHeader(h[:])
 		plen, covered := lens[e.pack]
-		if !ok || !covered || int64(e.off)+frameHeader+int64(e.stored) > plen ||
-			binary.LittleEndian.Uint64(rec[36:])>>8 != 0 ||
-			e.flags&frameDelta == 0 && e.base != (rawID{}) {
+		if !ok || !covered || int64(e.off)+int64(x.format.header())+int64(e.stored) > plen ||
+			binary.LittleEndian.Uint64(rec[16:])>>8 != 0 ||
+			e.flags&frameDelta == 0 && !bytes.Equal(rec[idxMetadata:], zero[:x.format.Size()]) {
 			return errIndex
 		}
 	}
@@ -221,6 +229,9 @@ func (x *idxFile) fanoutAt(b int) int { return int(binary.LittleEndian.Uint32(x.
 
 // find returns the record of id, or where it would be inserted.
 func (x *idxFile) find(id rawID) (int, bool) {
+	if id.format() != x.format {
+		return 0, false
+	}
 	b := x.bucket(id)
 	lo, hi := 0, x.fanoutAt(b)
 	if b > 0 {
@@ -229,10 +240,10 @@ func (x *idxFile) find(id rawID) (int, bool) {
 	key := binary.BigEndian.Uint64(id[:8])
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		rec := x.recs[mid*idxRecord : mid*idxRecord+20]
+		rec := x.record(mid)[:x.format.Size()]
 		c := cmp.Compare(binary.BigEndian.Uint64(rec), key)
 		if c == 0 {
-			c = bytes.Compare(rec[8:], id[8:])
+			c = bytes.Compare(rec[8:], id[8:x.format.Size()])
 		}
 		switch c {
 		case 0:
@@ -259,10 +270,13 @@ func (x *idxFile) covers(n uint32) bool {
 }
 
 // id returns the id of record i.
-func (x *idxFile) id(i int) rawID { return rawID(x.recs[i*idxRecord : i*idxRecord+20]) }
+func (x *idxFile) id(i int) rawID { return binaryID(x.record(i)[:x.format.Size()]) }
 
 // record returns the bytes of record i.
-func (x *idxFile) record(i int) []byte { return x.recs[i*idxRecord : (i+1)*idxRecord] }
+func (x *idxFile) record(i int) []byte {
+	size := idxMetadata + 2*x.format.Size()
+	return x.recs[i*size : (i+1)*size]
+}
 
 // at returns the freshness of record i.
 func (x *idxFile) at(i int) int64 { return int64(binary.LittleEndian.Uint64(x.fresh[8*i:])) }
@@ -270,20 +284,23 @@ func (x *idxFile) at(i int) int64 { return int64(binary.LittleEndian.Uint64(x.fr
 // entry decodes record i but for its freshness, which lives apart (see at),
 // so a lookup touches no more than the record.
 func (x *idxFile) entry(i int) packed {
-	rec := x.record(i)
-	return packed{
-		pack:   binary.LittleEndian.Uint32(rec[20:]),
-		off:    binary.LittleEndian.Uint32(rec[24:]),
-		stored: binary.LittleEndian.Uint32(rec[28:]),
-		raw:    binary.LittleEndian.Uint32(rec[32:]),
-		flags:  rec[36],
-		base:   rawID(rec[44:64]),
+	rec := x.record(i)[x.format.Size():]
+	e := packed{
+		pack:   binary.LittleEndian.Uint32(rec),
+		off:    binary.LittleEndian.Uint32(rec[4:]),
+		stored: binary.LittleEndian.Uint32(rec[8:]),
+		raw:    binary.LittleEndian.Uint32(rec[12:]),
+		flags:  rec[16],
 	}
+	if e.flags&frameDelta != 0 {
+		e.base = binaryID(rec[idxMetadata:])
+	}
+	return e
 }
 
 // freshOff is the file offset of record i's freshness.
 func (x *idxFile) freshOff(i int) int64 {
-	return int64(indexHeader + x.n*idxRecord + 4<<x.bits + len(x.packs)*idxPack + 8*i)
+	return int64(indexHeader + len(x.recs) + 4<<x.bits + len(x.packs)*idxPack + 8*i)
 }
 
 // setAt writes the freshness of record i in place; a failed write leaves the
@@ -350,20 +367,23 @@ func writeUpdates(updates []freshUpdate) {
 
 // encodeRecord fills rec with the index record of id at e.
 func encodeRecord(rec []byte, id rawID, e packed) {
-	clear(rec[:idxRecord])
-	copy(rec, id[:])
-	binary.LittleEndian.PutUint32(rec[20:], e.pack)
-	binary.LittleEndian.PutUint32(rec[24:], e.off)
-	binary.LittleEndian.PutUint32(rec[28:], e.stored)
-	binary.LittleEndian.PutUint32(rec[32:], e.raw)
-	rec[36] = e.flags
+	width := id.format().Size()
+	copy(rec, id[:width])
+	rec = rec[width:]
+	clear(rec)
+	binary.LittleEndian.PutUint32(rec, e.pack)
+	binary.LittleEndian.PutUint32(rec[4:], e.off)
+	binary.LittleEndian.PutUint32(rec[8:], e.stored)
+	binary.LittleEndian.PutUint32(rec[12:], e.raw)
+	rec[16] = e.flags
 	if e.flags&frameDelta != 0 {
-		copy(rec[44:], e.base[:])
+		copy(rec[idxMetadata:], e.base[:width])
 	}
 }
 
 // indexWriter streams an index: records in id order, then the tables.
 type indexWriter struct {
+	format Format
 	w      io.Writer
 	crc    uint32
 	bits   uint
@@ -388,8 +408,11 @@ func (iw *indexWriter) write(b []byte) {
 
 // add appends a record; records must come in ascending id order.
 func (iw *indexWriter) add(rec []byte) {
-	iw.write(rec[:idxRecord])
-	iw.crc = crc32.Update(iw.crc, castagnoli, rec[:idxRecord])
+	if len(rec) == idxMetadata+2*SHA256.Size() {
+		iw.format = SHA256
+	}
+	iw.write(rec)
+	iw.crc = crc32.Update(iw.crc, castagnoli, rec)
 	iw.counts[binary.BigEndian.Uint32(rec[:4])>>(32-iw.bits)]++
 	iw.n++
 }
@@ -417,7 +440,7 @@ func (iw *indexWriter) finish(packs []packLen, fresh func(yield func(int64) bool
 	}
 	var h [indexHeader]byte
 	copy(h[:], indexMagic)
-	binary.LittleEndian.PutUint32(h[8:], indexVersion)
+	binary.LittleEndian.PutUint32(h[8:], indexVersion+uint32(iw.format))
 	binary.LittleEndian.PutUint32(h[12:], uint32(iw.n))
 	binary.LittleEndian.PutUint32(h[16:], uint32(len(packs)))
 	binary.LittleEndian.PutUint32(h[20:], uint32(iw.bits))
@@ -427,24 +450,30 @@ func (iw *indexWriter) finish(packs []packLen, fresh func(yield func(int64) bool
 
 // encodeIndex returns the complete index of the objects in entries, all in
 // pack n of length size.
-func encodeIndex(entries map[rawID]packed, n uint32, size int64) []byte {
-	ids := make([]rawID, 0, len(entries))
-	for id := range entries {
+func encodeIndex(entries idMap[packed], n uint32, size int64) []byte {
+	ids := make([]rawID, 0, entries.len())
+	for id := range entries.all() {
 		ids = append(ids, id)
 	}
 	slices.SortFunc(ids, func(a, b rawID) int { return bytes.Compare(a[:], b[:]) })
 	var buf bytes.Buffer
-	buf.Grow(indexHeader + len(ids)*(idxRecord+8) + 4<<fanoutBits(len(ids)) + idxPack)
+	width := SHA1.Size()
+	if len(ids) != 0 {
+		width = ids[0].format().Size()
+	}
+	record := idxMetadata + 2*width
+	buf.Grow(indexHeader + len(ids)*(record+8) + 4<<fanoutBits(len(ids)) + idxPack)
 	buf.Write(make([]byte, indexHeader))
 	iw := newIndexWriter(&buf, len(ids))
-	var rec [idxRecord]byte
+	rec := make([]byte, record)
 	for _, id := range ids {
-		encodeRecord(rec[:], id, entries[id])
+		e, _ := entries.get(id)
+		encodeRecord(rec[:], id, e)
 		iw.add(rec[:])
 	}
 	h, _ := iw.finish([]packLen{{n, size}}, func(yield func(int64) bool) {
 		for _, id := range ids {
-			if !yield(entries[id].at) {
+			if e, _ := entries.get(id); !yield(e.at) {
 				return
 			}
 		}
@@ -487,7 +516,7 @@ func mergeRecords(srcs []*idxFile, drop map[uint32]bool, yield func(x *idxFile, 
 			if pos[k] >= x.n || x.id(pos[k]) != low {
 				continue
 			}
-			if win == nil && !drop[binary.LittleEndian.Uint32(x.record(pos[k])[20:])] {
+			if win == nil && !drop[binary.LittleEndian.Uint32(x.record(pos[k])[x.format.Size():])] {
 				win, wi = x, pos[k]
 			}
 			pos[k]++
@@ -572,7 +601,7 @@ func migrateIndex(path string, n uint32, size int64) bool {
 		binary.LittleEndian.Uint32(trailer[12:]) != crc32.Checksum(body, castagnoli) {
 		return false
 	}
-	entries := make(map[rawID]packed, len(body)/legacyRecord)
+	entries := newActiveMap(SHA1) // earlier releases stored SHA-1 objects only
 	for rec := range slices.Chunk(body, legacyRecord) {
 		e := packed{
 			pack:   n,
@@ -581,13 +610,13 @@ func migrateIndex(path string, n uint32, size int64) bool {
 			raw:    binary.LittleEndian.Uint32(rec[28:]),
 			flags:  rec[32],
 			at:     int64(binary.LittleEndian.Uint64(rec[36:])),
-			base:   rawID(rec[44:64]),
+			base:   binaryID(rec[44:64]),
 		}
 		if e.flags&frameDelta == 0 {
 			e.base = rawID{}
 		}
-		if _, dup := entries[rawID(rec[:20])]; !dup {
-			entries[rawID(rec[:20])] = e
+		if _, dup := entries.get(binaryID(rec[:20])); !dup {
+			entries.set(binaryID(rec[:20]), e)
 		}
 	}
 	data = encodeIndex(entries, n, size)

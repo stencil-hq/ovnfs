@@ -333,7 +333,7 @@ func TestDamagedStatCacheIsIgnored(t *testing.T) {
 // TestHashOnlyCaptureReadsCacheTrees lets a capture without a store (plan)
 // reuse the stat cache through CacheTrees, and hash everything without it.
 func TestHashOnlyCaptureReadsCacheTrees(t *testing.T) {
-	st, err := store.Open(t.TempDir(), 0)
+	st, err := store.SHA256.Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -458,7 +459,7 @@ func TestSnapshotKeepsNestedEmptyDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]store.File{"x": files["x"], "a/b/c": {Mode: store.ModeDir, ID: store.EmptyTree}}
+	want := map[string]store.File{"x": files["x"], "a/b/c": {Mode: store.ModeDir, ID: store.SHA256.EmptyTree()}}
 	if len(files) != len(want) || files["a/b/c"] != want["a/b/c"] {
 		t.Fatalf("snapshot leaves %v, want x and the empty a/b/c", files)
 	}
@@ -714,6 +715,104 @@ func TestStoredLayerKeepsOnlyRawLeftovers(t *testing.T) {
 	check()
 }
 
+// TestPlanSizesTwiceMovedGitDirectory checks Plan counts unstored Git-backed
+// files moved before a snapshot and again while the head snapshot is unhashed,
+// in both object formats, at their fixture sizes.
+func TestPlanSizesTwiceMovedGitDirectory(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			isolateGit(t)
+			unstored := func(t *testing.T, f *fixture, paths ...string) {
+				t.Helper()
+				h, err := f.reg.lookupCheckout("c")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range paths {
+					leaf, ok := h.base.view.Leaf(p)
+					if !ok || leaf.ID == "" || f.reg.store.Has(leaf.ID) {
+						t.Fatalf("leaf %s = %+v, %v; want an unstored Git-backed blob", p, leaf, ok)
+					}
+				}
+			}
+			repo := func(t *testing.T, files map[string]string) string {
+				t.Helper()
+				dir := folder(t, files)
+				gitRun(t, dir, "init", "-q", "-b", "main", "--object-format="+format)
+				gitRun(t, dir, "add", "--all")
+				gitRun(t, dir, "commit", "-qm", "init")
+				return dir
+			}
+			t.Run("twice moved", func(t *testing.T) {
+				content := "tracked"
+				f := newFixture(t)
+				f.newCheckout(repo(t, map[string]string{"dir/a.txt": content}), "c")
+				unstored(t, f, "dir/a.txt")
+				renameCheckout(t, f, "c", "dir", "moved")
+				if _, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c", Wait: true}); err != nil {
+					t.Fatal(err)
+				}
+				renameCheckout(t, f, "c", "moved", "again")
+				plan, err := f.reg.Plan(ctx, api.PlanArgs{Checkout: "c"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if plan.Source.Files != 1 || plan.Source.Bytes != int64(len(content)) || !slices.Equal(plan.Source.Paths, []string{"again/a.txt"}) {
+					t.Fatalf("plan source = %+v, want 1 file and %d bytes at again/a.txt; the twice-moved Git-backed file must not size as zero", plan.Source, len(content))
+				}
+			})
+			t.Run("unhashed head replays redirects once", func(t *testing.T) {
+				contentDir, contentNew := "0123456789", "abc"
+				f := newFixture(t)
+				f.newCheckout(repo(t, map[string]string{"dir/a.txt": contentDir, "new/a.txt": contentNew}), "c")
+				unstored(t, f, "dir/a.txt", "new/a.txt")
+				renameCheckout(t, f, "c", "dir", "old")
+				if _, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c", Wait: true}); err != nil {
+					t.Fatal(err)
+				}
+				renameCheckout(t, f, "c", "new", "dir")
+				hashed := make(chan struct{})
+				release := make(chan struct{})
+				t.Cleanup(func() {
+					select {
+					case <-release:
+					default:
+						close(release)
+					}
+				})
+				f.reg.config.Emit = func(e Event) {
+					if e.Name == "hashed" {
+						close(hashed)
+						<-release
+					}
+				}
+				second, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-hashed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("second snapshot never hashed")
+				}
+				plan, err := f.reg.Plan(ctx, api.PlanArgs{Checkout: "c"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantBytes := int64(len(contentDir) + len(contentNew))
+				if plan.Source.Files != 2 || plan.Source.Bytes != wantBytes || !slices.Equal(plan.Source.Paths, []string{"dir/a.txt", "old/a.txt"}) {
+					t.Fatalf("plan source = %+v, want 2 files and %d bytes at dir/a.txt and old/a.txt; replaying the first redirect again sizes old/a.txt as new/a.txt", plan.Source, wantBytes)
+				}
+				close(release)
+				if _, err := f.reg.waitHashed(ctx, f.reg.snapshots[second.Snapshot.ID]); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
 // TestStoredLayerKeepsAppleDoubleSidecars checks that the AppleDouble sidecars
 // a macOS NFS client writes for xattrs, which stay raw, remain readable once
 // their snapshot's layer is stored, before and after a restart, though every
@@ -891,5 +990,205 @@ func TestStoredLayerCopyUpAndDiff(t *testing.T) {
 	}
 	if got := f.read("c", "run.sh"); got != "#!/bin/sh\necho hi\n" {
 		t.Fatalf("run.sh reads %q", got)
+	}
+}
+
+// mixedFormatFolder returns a plain folder (the store's SHA-256 format) with an
+// empty directory and a nested SHA-1 repository.
+func mixedFormatFolder(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGit(t)
+	dir := folder(t, map[string]string{
+		"outer.txt":         "outer\n",
+		"move/a.txt":        "a\n",
+		"move/sub/b.txt":    "b\n",
+		"nested/inner.txt":  "inner\n",
+		"nested/swap/x.txt": "x\n",
+	})
+	if err := os.MkdirAll(filepath.Join(dir, "move", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(dir, "nested")
+	gitRun(t, nested, "init", "-q", "-b", "main", "--object-format=sha1")
+	gitRun(t, nested, "add", "--all")
+	gitRun(t, nested, "commit", "-qm", "init")
+	return dir
+}
+
+// mixedFormatOf returns the native format of a mixedFormatFolder path.
+func mixedFormatOf(p string) store.Format {
+	if p == "nested" || strings.HasPrefix(p, "nested/") {
+		return store.SHA1
+	}
+	return store.SHA256
+}
+
+// renameCheckout renames a directory through the checkout's overlay.
+func renameCheckout(t *testing.T, f *fixture, name, from, to string) {
+	t.Helper()
+	var s Session
+	if err := f.reg.Enter(name, &s); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Done()
+	if err := s.FS.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkMixedTree flattens tree and checks every leaf against contents and
+// emptyDirs in the native format of the region holding it.
+func checkMixedTree(t *testing.T, f *fixture, tree store.OID, contents map[string]string, emptyDirs []string) {
+	t.Helper()
+	if tree.Format() != store.SHA256 {
+		t.Fatalf("root tree %s is format %d, want SHA-256", tree, tree.Format())
+	}
+	want := make(map[string]store.File, len(contents)+len(emptyDirs))
+	for p, data := range contents {
+		want[p] = store.File{Mode: store.ModeFile, ID: mixedFormatOf(p).HashBytes("blob", []byte(data))}
+	}
+	for _, p := range emptyDirs {
+		want[p] = store.File{Mode: store.ModeDir, ID: mixedFormatOf(p).EmptyTree()}
+	}
+	files, err := f.reg.store.Flatten(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(files, want) {
+		t.Fatalf("snapshot leaves differ from the native-format leaves:\n got %v\nwant %v", files, want)
+	}
+}
+
+// TestSnapshotHashesMovedDirectoriesAcrossFormats checks directories moved
+// between the outer SHA-256 region and a nested SHA-1 repository, untouched
+// and edited, keep each leaf in its destination's native format.
+func TestSnapshotHashesMovedDirectoriesAcrossFormats(t *testing.T) {
+	ctx := context.Background()
+	run := func(name, from, to string, outerToInner bool, edit map[string]string) {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.newCheckout(mixedFormatFolder(t), "c")
+			renameCheckout(t, f, "c", from, to)
+			for p, data := range edit {
+				f.put("c", p, data)
+			}
+			contents := map[string]string{
+				"outer.txt":        "outer\n",
+				"nested/inner.txt": "inner\n",
+			}
+			var empty []string
+			if outerToInner {
+				contents["nested/moved/a.txt"] = "a\n"
+				contents["nested/moved/sub/b.txt"] = "b\n"
+				contents["nested/swap/x.txt"] = "x\n"
+				empty = []string{"nested/moved/empty"}
+			} else {
+				contents["swapped/x.txt"] = "x\n"
+				contents["move/a.txt"] = "a\n"
+				contents["move/sub/b.txt"] = "b\n"
+				empty = []string{"move/empty"}
+			}
+			maps.Copy(contents, edit)
+			plan, err := f.reg.Plan(ctx, api.PlanArgs{Checkout: "c"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wantBytes int64
+			for _, data := range contents {
+				wantBytes += int64(len(data))
+			}
+			if plan.Source.Files != len(contents) || plan.Source.Bytes != wantBytes {
+				t.Fatalf("plan source = %+v, want %d files and %d bytes including the moved files' fixture bytes", plan.Source, len(contents), wantBytes)
+			}
+			reply, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c", Wait: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkMixedTree(t, f, store.OID(reply.Snapshot.Tree), contents, empty)
+			if _, err := f.reg.New(ctx, api.NewArgs{Snapshot: reply.Snapshot.ID, Name: "view"}); err != nil {
+				t.Fatal(err)
+			}
+			for p, data := range contents {
+				if got := f.read("view", p); got != data {
+					t.Fatalf("snapshot content of %s = %q, want %q", p, got, data)
+				}
+			}
+			if outerToInner {
+				if got := f.read("view", "move/a.txt"); got != "<absent>" {
+					t.Fatalf("moved source path still reads %q", got)
+				}
+			} else if got := f.read("view", "nested/swap/x.txt"); got != "<absent>" {
+				t.Fatalf("moved source path still reads %q", got)
+			}
+		})
+	}
+	run("sha256 into sha1 untouched", "move", "nested/moved", true, nil)
+	run("sha256 into sha1 edited", "move", "nested/moved", true, map[string]string{"nested/moved/a.txt": "edited\n"})
+	run("sha1 into sha256 untouched", "nested/swap", "swapped", false, nil)
+	run("sha1 into sha256 edited", "nested/swap", "swapped", false, map[string]string{"swapped/x.txt": "edited\n"})
+}
+
+// TestMixedFormatMovesPersistAcrossRestartAndFork checks a snapshot, restart
+// and fork keep the outer SHA-256 and nested SHA-1 boundaries, so later edits
+// in either moved directory hash in that region's native format.
+func TestMixedFormatMovesPersistAcrossRestartAndFork(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	f.newCheckout(mixedFormatFolder(t), "c")
+	renameCheckout(t, f, "c", "move", "nested/moved")
+	renameCheckout(t, f, "c", "nested/swap", "swapped")
+	first, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c", Wait: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := map[string]string{
+		"outer.txt":              "outer\n",
+		"nested/inner.txt":       "inner\n",
+		"nested/moved/a.txt":     "a\n",
+		"nested/moved/sub/b.txt": "b\n",
+		"swapped/x.txt":          "x\n",
+	}
+	checkMixedTree(t, f, store.OID(first.Snapshot.Tree), contents, []string{"nested/moved/empty"})
+
+	f.reopen()
+	f.put("c", "nested/moved/a.txt", "edited in sha1\n")
+	f.put("c", "swapped/x.txt", "edited in sha256\n")
+	contents["nested/moved/a.txt"] = "edited in sha1\n"
+	contents["swapped/x.txt"] = "edited in sha256\n"
+	second, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "c", Wait: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMixedTree(t, f, store.OID(second.Snapshot.Tree), contents, []string{"nested/moved/empty"})
+
+	fork, err := f.reg.Fork(ctx, api.ForkArgs{Checkout: "c", Name: "child"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashed, err := f.reg.waitHashed(ctx, f.reg.snapshots[fork.Snapshot.ID])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hashed.Snapshot.Tree == "" || hashed.Snapshot.Tree != second.Snapshot.Tree {
+		t.Fatalf("fork snapshot tree %s, want the parent's %s", hashed.Snapshot.Tree, second.Snapshot.Tree)
+	}
+	f.put("child", "nested/moved/sub/b.txt", "child in sha1\n")
+	f.put("child", "swapped/x.txt", "child in sha256\n")
+	childContents := maps.Clone(contents)
+	childContents["nested/moved/sub/b.txt"] = "child in sha1\n"
+	childContents["swapped/x.txt"] = "child in sha256\n"
+	third, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "child", Wait: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMixedTree(t, f, store.OID(third.Snapshot.Tree), childContents, []string{"nested/moved/empty"})
+	if got := f.read("c", "nested/moved/sub/b.txt"); got != "b\n" {
+		t.Fatalf("fork changed the parent's nested file to %q", got)
+	}
+	if got := f.read("child", "nested/moved/sub/b.txt"); got != "child in sha1\n" {
+		t.Fatalf("fork child reads %q", got)
 	}
 }

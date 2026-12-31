@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +12,10 @@ import (
 	"testing"
 
 	"github.com/stencil-hq/ovnfs/api"
+	"github.com/stencil-hq/ovnfs/base"
+	"github.com/stencil-hq/ovnfs/rules"
+	"github.com/stencil-hq/ovnfs/source"
+	"github.com/stencil-hq/ovnfs/store"
 )
 
 // landFixture is a repository on main with a committed three-file tree and a
@@ -120,6 +125,173 @@ func TestLandKeepsTheFoldersEdits(t *testing.T) {
 	again, err := f.reg.Land(ctx, api.LandArgs{Checkout: "work", SkipDirty: true})
 	if err != nil || again.Old != want || again.Commit != want || again.Left != 1 || len(again.Applied)+len(again.Merged) != 0 {
 		t.Errorf("landing again = %+v, %v; want nothing to land", again, err)
+	}
+}
+
+// legacySHA1Checkout opens a checkout on dir, then rewrites its base as a
+// historical SHA-1 capture of the SHA-256 repository, as an older build wrote.
+func legacySHA1Checkout(t *testing.T, dir, name string) *fixture {
+	t.Helper()
+	ctx := context.Background()
+	f := newFixture(t)
+	f.newCheckout(dir, name)
+	if err := f.reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d := readDisk(t, f.state)
+	if len(d.Bases) != 1 {
+		t.Fatalf("bases = %d, want 1", len(d.Bases))
+	}
+	meta := d.Bases[0]
+	res, err := source.Capture(ctx, source.Options{Root: dir, Rules: rules.Set{Rules: rules.Builtins()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.OpenPair(filepath.Join(f.state, "store"), 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha1Store := st.For(store.SHA1)
+	legacy := make(map[string]store.File, len(res.Files))
+	for p, leaf := range res.Files {
+		if leaf.Mode == store.ModeDir {
+			legacy[p] = store.File{Mode: store.ModeDir, ID: store.SHA1.EmptyTree()}
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := sha1Store.PutBytes(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy[p] = store.File{Mode: leaf.Mode, ID: id}
+	}
+	res.Files = legacy
+	if res.Tree, err = sha1Store.Build(legacy); err != nil {
+		t.Fatal(err)
+	}
+	c := base.Config{ID: meta.ID, StateDir: filepath.Join(f.state, "bases", meta.ID), Store: st}
+	b, err := base.CreateCaptured(c, res, meta.ForkTime, meta.ReuseKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	meta.Tree = res.Tree
+	meta.Formats = nil
+	d.Bases[0] = meta
+	if err := writeState(f.state, d); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	h, err := f.reg.lookupCheckout(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.base.view.Meta().Tree.Format() != store.SHA1 {
+		t.Fatalf("legacy base tree %s is not SHA-1", h.base.view.Meta().Tree)
+	}
+	return f
+}
+
+// TestLegacySHA1CaptureOverSHA256GitLand checks a legacy SHA-1 capture over a
+// SHA-256 repository is clean when its bytes match Git, detects a genuine
+// uncommitted edit, and lands a committed edit without treating unchanged
+// files as dirty.
+func TestLegacySHA1CaptureOverSHA256GitLand(t *testing.T) {
+	isolateGit(t)
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	ctx := context.Background()
+	dir := folder(t, map[string]string{"a.txt": "one\ntwo\n", "b.txt": "b\n"})
+	gitRun(t, dir, "init", "-q", "-b", "main", "--object-format=sha256")
+	gitRun(t, dir, "add", "--all")
+	gitRun(t, dir, "commit", "-qm", "initial")
+	f := legacySHA1Checkout(t, dir, "work")
+	if got := f.read("work", "a.txt"); got != "one\ntwo\n" {
+		t.Fatalf("legacy checkout a.txt = %q", got)
+	}
+	clean, err := f.reg.Land(ctx, api.LandArgs{Checkout: "work", DryRun: true})
+	if err != nil || clean.Left != 0 {
+		t.Fatalf("clean legacy land = %+v, %v; want no dirty paths", clean, err)
+	}
+
+	f.put("work", "b.txt", "changed\n")
+	if _, err := f.reg.Land(ctx, api.LandArgs{Checkout: "work", DryRun: true}); err == nil ||
+		!strings.Contains(err.Error(), "b.txt") || strings.Contains(err.Error(), "a.txt") {
+		t.Fatalf("dirty legacy land = %v, want only b.txt named", err)
+	}
+
+	work := t.TempDir()
+	git := func(args ...string) {
+		gitRun(t, work, append([]string{"--git-dir", f.gitdir("work"), "--work-tree", work}, args...)...)
+	}
+	write(t, filepath.Join(work, "a.txt"), "ONE\ntwo\n")
+	f.put("work", "a.txt", "ONE\ntwo\n")
+	git("add", "a.txt")
+	git("commit", "-qm", "edit a")
+	land, err := f.reg.Land(ctx, api.LandArgs{Checkout: "work", SkipDirty: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if land.Left != 1 || !slices.Contains(changed(land.Applied), "M a.txt") {
+		t.Fatalf("legacy land = %+v, want only a.txt landed and b.txt left", land)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(got) != "ONE\ntwo\n" {
+		t.Fatalf("landed a.txt = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "b.txt")); err != nil || string(got) != "b\n" {
+		t.Fatalf("uncommitted b.txt reached the folder: %q, %v", got, err)
+	}
+}
+
+// TestLegacySHA1CaptureOverSHA256GitDiff checks a legacy SHA-1 capture over a
+// SHA-256 repository reports genuine text and binary edits, and its binary
+// patch applies with Git.
+func TestLegacySHA1CaptureOverSHA256GitDiff(t *testing.T) {
+	isolateGit(t)
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	ctx := context.Background()
+	dir := folder(t, map[string]string{"a.txt": "one\ntwo\n", "b.txt": "b\n", "blob.bin": "\x00\x01old"})
+	gitRun(t, dir, "init", "-q", "-b", "main", "--object-format=sha256")
+	gitRun(t, dir, "config", "core.autocrlf", "false")
+	gitRun(t, dir, "add", "--all")
+	gitRun(t, dir, "commit", "-qm", "initial")
+	f := legacySHA1Checkout(t, dir, "app")
+	f.put("app", "a.txt", "one\n2\n")
+	f.put("app", "blob.bin", "\x00\x01new")
+	diff, err := f.reg.Diff(ctx, api.DiffArgs{Checkout: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, len(diff.Changes))
+	for i, c := range diff.Changes {
+		got[i] = c.Status + " " + c.Path
+	}
+	if want := []string{"M a.txt", "M blob.bin"}; !slices.Equal(got, want) {
+		t.Fatalf("legacy diff changes = %v, want %v", got, want)
+	}
+	binary, err := f.reg.Diff(ctx, api.DiffArgs{Checkout: "app", Binary: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := filepath.Join(t.TempDir(), "legacy.patch")
+	if err := os.WriteFile(patch, []byte(binary.Patch), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dir, "apply", "--check", patch)
+	gitRun(t, dir, "apply", patch)
+	for p, want := range map[string]string{"a.txt": "one\n2\n", "blob.bin": "\x00\x01new", "b.txt": "b\n"} {
+		got, err := os.ReadFile(filepath.Join(dir, p))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s after git apply = %q, %v; want %q\npatch:\n%s", p, got, err, want, binary.Patch)
+		}
 	}
 }
 

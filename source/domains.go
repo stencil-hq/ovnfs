@@ -16,6 +16,7 @@ import (
 
 	"github.com/stencil-hq/ovnfs/git"
 	"github.com/stencil-hq/ovnfs/rules"
+	"github.com/stencil-hq/ovnfs/store"
 )
 
 // Repo is a git repository found under a source root.
@@ -238,6 +239,34 @@ func (d *Domains) Repos() []Repo {
 	out := append([]Repo(nil), d.repos...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
+}
+
+// repoFormat returns the native format for files in a repository or the
+// enclosing store's format for a non-Git folder.
+func repoFormat(repo *git.Repo, fallback store.Format) store.Format {
+	if repo == nil {
+		return fallback
+	}
+	if repo.UsesSHA256() {
+		return store.SHA256
+	}
+	return store.SHA1
+}
+
+// Formats returns the boundaries at which snapshot trees change stores.
+func (d *Domains) Formats() map[string]store.Format {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var formats map[string]store.Format
+	for _, dom := range d.list {
+		if dom.path != "" && dom.repo != nil {
+			if formats == nil {
+				formats = make(map[string]store.Format)
+			}
+			formats[dom.path] = repoFormat(dom.repo, store.SHA256)
+		}
+	}
+	return formats
 }
 
 // Repo returns the opened repository whose work tree is root-relative path p.

@@ -400,8 +400,8 @@ func TestRemotePullTouchFailedSymlink(t *testing.T) {
 	// The name is unlinked before its incoming symlink is created. The
 	// host refuses the NUL target, so the resulting change is a deletion.
 	old, target := []byte("before"), []byte("invalid\x00target")
-	base := store.File{Mode: store.ModeFile, ID: store.HashBytes("blob", old)}
-	link := store.File{Mode: store.ModeSymlink, ID: store.HashBytes("blob", target)}
+	base := store.File{Mode: store.ModeFile, ID: store.SHA256.HashBytes("blob", old)}
+	link := store.File{Mode: store.ModeSymlink, ID: store.SHA256.HashBytes("blob", target)}
 	pulled := peer.Pulled{
 		Base: map[string]store.File{"name": base}, Files: map[string]store.File{"name": link},
 		Data: map[store.OID][]byte{base.ID: old, link.ID: target},

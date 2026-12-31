@@ -45,7 +45,7 @@ func (l *landFiles) plan(h *checkoutRecord, from, to map[string]store.File, base
 				}
 			}
 			name := filepath.Join(l.worktree, filepath.FromSlash(p))
-			f, _, err := leafAt(name)
+			f, _, err := leafAt(name, h.base.view.Format(p))
 			if err != nil {
 				return nil, err
 			}
@@ -112,7 +112,7 @@ func (r *Registry) uncommitted(h *checkoutRecord, l *landFiles) (landed, left []
 		if f.Mode == store.ModeDir || f == l.head[p] || !own(p, f) {
 			continue
 		}
-		equal, err := l.sameWorktreeBlob(h, p, f, l.head[p], func() ([]byte, error) { return r.content(h, f, live.supplier(p)) })
+		equal, err := l.sameWorktreeBlob(h, p, f, l.head[p], func() ([]byte, error) { return live.supplier(p).read(h.base, f) })
 		if err != nil {
 			return nil, nil, err
 		}
@@ -140,22 +140,30 @@ func pathList(paths []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(paths[:shown], ", "), len(paths)-shown)
 }
 
+// sameWorktreeBlob reports whether working, the checkout's or folder's leaf,
+// holds what committed, a blob Git names, holds. A capture made before native
+// object formats names leaves in its own format, so the bytes are compared in
+// committed's format instead.
 func (l *landFiles) sameWorktreeBlob(h *checkoutRecord, p string, working, committed store.File, read func() ([]byte, error)) (bool, error) {
 	if working == committed {
 		return true, nil
 	}
-	if !regular(working) || working.Mode != committed.Mode {
+	crossFormat := working.ID.Format() != committed.ID.Format()
+	if working.Mode != committed.Mode || !regular(working) && !crossFormat {
 		return false, nil
 	}
-	if h.base.view.LFSLeaf(p, committed.ID) {
+	if regular(working) && h.base.view.LFSLeaf(p, committed.ID) {
 		data, err := h.base.view.Content(p, committed.ID)
-		return err == nil && blobID(data) == working.ID, err
+		return err == nil && working.ID.Format().HashBytes("blob", data) == working.ID, err
 	}
 	data, err := read()
 	if err != nil {
 		return false, err
 	}
-	if !bytes.Contains(data, []byte("\r\n")) {
+	if crossFormat && committed.ID.Format().HashBytes("blob", data) == committed.ID {
+		return true, nil
+	}
+	if !regular(working) || !bytes.Contains(data, []byte("\r\n")) {
 		return false, nil
 	}
 	c, err := newEOLConverter(l.ctx, h.base.view, []string{p})
@@ -168,20 +176,32 @@ func (l *landFiles) sameWorktreeBlob(h *checkoutRecord, p string, working, commi
 }
 
 // moveBase uses the target's committed contents for paths changed since the
-// capture. If they match the destination after line ending conversion, use
-// the actual working bytes so the ordinary merge sees a clean file.
+// capture. A capture in another object format names the committed content as
+// the capture does, and if the destination matches it after line ending
+// conversion, the actual working bytes are used so the ordinary merge sees a
+// clean file.
 func (l *landFiles) moveBase(h *checkoutRecord, p string, from map[string]store.File) error {
 	old := l.old[p]
 	if old.ID == "" {
 		delete(from, p)
 		return nil
 	}
-	from[p] = old
+	format := h.base.view.Format(p)
+	base := old
+	if old.Mode != store.ModeDir && old.ID.Format() != format {
+		data, err := h.base.view.Blob(p, old.ID)
+		if err != nil {
+			return err
+		}
+		base.ID = format.HashBytes("blob", data)
+		l.adjust(p, data)
+	}
+	from[p] = base
 	if !regular(old) {
 		return nil
 	}
 	name := filepath.Join(h.base.view.Meta().Dir, filepath.FromSlash(p))
-	ours, _, err := leafAt(name)
+	ours, _, err := leafAt(name, format)
 	if err != nil || ours == old {
 		return err
 	}
@@ -190,16 +210,26 @@ func (l *landFiles) moveBase(h *checkoutRecord, p string, from map[string]store.
 		data, err = os.ReadFile(name)
 		return data, err
 	})
-	if err == nil && same && data == nil {
-		data, err = os.ReadFile(name)
-	}
-	if err == nil && same && blobID(data) == ours.ID {
-		if l.adjusted == nil {
-			l.adjusted = make(map[string][]byte)
+	if err == nil && same {
+		if data == nil {
+			data, err = os.ReadFile(name)
 		}
-		l.adjusted[p], from[p] = data, ours
+		if err == nil {
+			base = ours
+			l.adjust(p, data)
+		}
 	}
+	from[p] = base
 	return err
+}
+
+// adjust records data as p's merge base content, for reads that bypass the
+// working file.
+func (l *landFiles) adjust(p string, data []byte) {
+	if l.adjusted == nil {
+		l.adjusted = make(map[string][]byte)
+	}
+	l.adjusted[p] = data
 }
 
 func (l *landFiles) readBase(p string, id store.OID) ([]byte, error) {
@@ -226,34 +256,19 @@ func (l *landFiles) readTheirs(p string, id store.OID) ([]byte, error) {
 }
 
 // gitLeaves projects the regular and symlink entries Git tracks onto the
-// merge's file representation; Git links have no file payload to merge.
+// merge's file representation; Git links have no file payload to merge. Ids
+// stay the repository's native names; a capture in another object format
+// compares them by content.
 func gitLeaves(ctx context.Context, repo *git.Repo, rev string) (map[string]store.File, error) {
 	entries, err := repo.LsTree(ctx, rev)
 	if err != nil {
 		return nil, err
 	}
 	files := make(map[string]store.File, len(entries))
-	var objects *git.Objects
 	for _, e := range entries {
-		if e.Type != "blob" {
-			continue
+		if e.Type == "blob" {
+			files[e.Path] = store.File{ID: store.OID(e.OID), Mode: e.Mode}
 		}
-		id := store.OID(e.OID)
-		if len(e.OID) != 40 {
-			if objects == nil {
-				objects, err = repo.Objects()
-				if err != nil {
-					return nil, err
-				}
-				defer objects.Close()
-			}
-			data, err := objects.Blob(e.OID)
-			if err != nil {
-				return nil, err
-			}
-			id = blobID(data)
-		}
-		files[e.Path] = store.File{ID: id, Mode: e.Mode}
 	}
 	return files, nil
 }

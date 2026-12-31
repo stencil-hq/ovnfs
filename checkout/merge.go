@@ -317,11 +317,11 @@ func (r *Registry) setMergeBases(h *checkoutRecord, all map[string]map[string]st
 			if err != nil {
 				return err
 			}
-			if _, err := r.store.PutBytes(data); err != nil {
+			if _, err := r.store.For(f.ID.Format()).PutBytes(data); err != nil {
 				return err
 			}
 		}
-		tree, err := r.store.Build(bases)
+		tree, err := h.base.view.Store().BuildCaptures(bases, h.base.view.Meta().Formats)
 		if err != nil {
 			return err
 		}

@@ -288,6 +288,11 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 				s.Invalidate(name, paths, trees)
 			}
 		},
+		Removed: func(name string) {
+			if s := fuseServer.Load(); s != nil {
+				s.Invalidate(name, []string{""}, nil)
+			}
+		},
 		Changed: func(name string, added bool) {
 			if s := smbServer.Load(); s != nil {
 				if added {

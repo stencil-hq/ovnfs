@@ -3,16 +3,17 @@
 // cloneFile bytes are appended, zstd-compressed where that shrinks them, to
 // pack files indexed by sorted, memory-mapped index files (see index.go). Larger blobs stay loose when reflinked, or
 // use content-defined packed chunks when copying; loose blobs contain exactly
-// the file's bytes and can be cloned into a checkout. Ids are Git SHA-1 ids,
-// so a snapshot tree built
-// here is byte-identical to the one git would write.
+// the file's bytes and can be cloned into a checkout. Ids are Git object
+// names in the store's format, SHA-1 or SHA-256, so a snapshot tree built
+// here is byte-identical to the one git would write in that format.
 //
 // On-disk layout:
 //
+//	<dir>/format                    "sha256\n" in a SHA-256 store; a SHA-1 store has none
 //	<dir>/packs/<n>.pack            appended object frames (see pack.go)
 //	<dir>/packs/<n>.idx             index of a sealed (full) pack
 //	<dir>/packs/<g>.midx            index merged from the indexes of many sealed packs
-//	<dir>/objects/<2 hex>/<38 hex>  loose object body, read-only (0444)
+//	<dir>/objects/<2 hex>/<rest>    loose object body, read-only (0444); 38 or 62 hex
 //	<dir>/tmp/<unique>              private staging files, renamed into objects
 //	<dir>/epoch                     token Sweep replaces before it removes objects
 //
@@ -24,6 +25,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,11 +45,51 @@ import (
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
 )
 
-// OID is a git object id: 40 lowercase hex SHA-1 over "<type> <len>\x00<body>".
+// Format is the object format of a store. The zero value is the legacy format.
+// The numbers are persistent: pack frames, index versions, base metadata and
+// peer messages record them.
+type Format uint8
+
+// Object formats, by persistent number.
+const (
+	SHA1   Format = 0
+	SHA256 Format = 1
+)
+
+// Size returns the number of bytes in a binary object name.
+func (f Format) Size() int {
+	if f == SHA256 {
+		return sha256.Size
+	}
+	return sha1.Size
+}
+
+// OID is a full lowercase hexadecimal Git object name.
 type OID string
 
-// EmptyTree is the id of the tree with no entries; it is valid even if never stored.
+// Format returns the algorithm of a validated object name.
+func (id OID) Format() Format {
+	if len(id) == 2*sha256.Size {
+		return SHA256
+	}
+	return SHA1
+}
+
+// EmptyTree is the SHA-1 name of the tree with no entries.
 const EmptyTree OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+var emptySHA256 = SHA256.HashBytes("tree", nil)
+
+// EmptyTree returns the native name of the empty tree.
+func (f Format) EmptyTree() OID {
+	if f == SHA256 {
+		return emptySHA256
+	}
+	return EmptyTree
+}
+
+// IsEmptyTree reports whether id names the empty tree in either format.
+func (id OID) IsEmptyTree() bool { return id == EmptyTree || id == emptySHA256 }
 
 // Git tree entry modes used by snapshots.
 const (
@@ -75,9 +117,9 @@ func ModeOf(m os.FileMode) (uint32, bool) {
 	return 0, false
 }
 
-// Valid reports whether id is a well-formed 40-character lowercase hex SHA-1.
+// Valid reports whether id is a full lowercase SHA-1 or SHA-256 name.
 func (id OID) Valid() bool {
-	if len(id) != 2*sha1.Size {
+	if len(id) != 2*sha1.Size && len(id) != 2*sha256.Size {
 		return false
 	}
 	for i := range len(id) {
@@ -94,6 +136,8 @@ func (id OID) Valid() bool {
 // process owns a store: Sweep coordinates with the store's other users through
 // memory, not the filesystem.
 type Store struct {
+	Format
+	other   *Store
 	packs   *packSet
 	objects string
 	tmp     string
@@ -132,44 +176,283 @@ type Store struct {
 	seq     atomic.Uint64
 	nonce   string
 	cache   *blobCache // nil when off
+	// created is set once the store's directories exist: by Open, or for a
+	// sibling OpenPair did not find, by its first write (see create).
+	// createMu serializes creating them; Sweep holds it, so a store it found
+	// uncreated stays so until it ends.
+	created  atomic.Bool
+	createMu sync.Mutex
 }
 
-// Open prepares (creating if needed) the object store rooted at dir; cache bounds
-// the bytes of small blobs kept in memory (0 disables the cache).
+// Open prepares (creating if needed) the SHA-1 object store rooted at dir; cache
+// bounds the bytes of small blobs kept in memory (0 disables the cache).
 func Open(dir string, cache int64) (*Store, error) {
-	s := &Store{objects: filepath.Join(dir, "objects"), tmp: filepath.Join(dir, "tmp"), epochAt: filepath.Join(dir, "epoch"), roots: map[OID]time.Time{}, cache: newBlobCache(cache)}
-	if err := os.MkdirAll(s.tmp, 0o755); err != nil {
-		return nil, fmt.Errorf("open store %s: %w", dir, err)
-	}
-	packs, err := openPacks(filepath.Join(dir, "packs"))
+	return SHA1.Open(dir, cache)
+}
+
+// OpenPair opens the store at dir in the format it was created in, a new
+// one in SHA-256, paired with a sibling for the other format at dir+".sha1"
+// or dir+".sha256". A sibling that does not exist yet stores nothing until
+// its first write creates it; reads, Hold, Epoch and Sweep leave it absent.
+// A single cache budget covers both stores.
+func OpenPair(dir string, cache int64) (*Store, error) {
+	format, known, _, err := readFormat(dir)
 	if err != nil {
+		return nil, err
+	}
+	if !known {
+		format = SHA256
+	}
+	other, suffix := SHA1, ".sha1"
+	if format == SHA1 {
+		other, suffix = SHA256, ".sha256"
+	}
+	primary, err := format.Open(dir, cache)
+	if err != nil {
+		return nil, err
+	}
+	var sibling *Store
+	path := dir + suffix
+	_, err = os.Stat(path)
+	switch {
+	case err == nil:
+		sibling, err = other.Open(path, 0)
+	case errors.Is(err, fs.ErrNotExist):
+		sibling, err = other.newStore(path, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	sibling.cache = primary.cache
+	primary.other, sibling.other = sibling, primary
+	return primary, nil
+}
+
+// For selects the physical store for f. A standalone store has no sibling.
+func (s *Store) For(f Format) *Store {
+	if s != nil && s.Format != f {
+		return s.other
+	}
+	return s
+}
+
+// route returns the store holding objects named like id: nil when id is
+// malformed or its format has no store.
+func (s *Store) route(id OID) *Store {
+	if !id.Valid() {
+		return nil
+	}
+	return s.For(id.Format())
+}
+
+// lead returns the store of a pair whose locks are taken first, the SHA-1
+// one: Hold, Epoch and Sweep all start there, so none waits on another in
+// the opposite order.
+func (s *Store) lead() *Store {
+	if s.other != nil && s.Format == SHA256 {
+		return s.other
+	}
+	return s
+}
+
+// Open opens a store in its original format, creating it in f when dir is
+// missing or empty. Unmarked existing stores are SHA-1.
+func (f Format) Open(dir string, cache int64) (*Store, error) {
+	s, err := f.newStore(dir, cache)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.prepare(); err != nil {
+		return nil, err
+	}
+	if s.packs, err = openPacks(s.packs.dir, f); err != nil {
 		return nil, fmt.Errorf("open store %s: %w", dir, err)
 	}
-	s.packs = packs
-	for i := range 256 {
-		if err := os.MkdirAll(filepath.Join(s.objects, fmt.Sprintf("%02x", i)), 0o755); err != nil {
-			return nil, fmt.Errorf("open store %s: %w", dir, err)
-		}
+	if err := s.loadEpoch(); err != nil {
+		return nil, fmt.Errorf("open store %s: %w", dir, err)
+	}
+	s.created.Store(true)
+	return s, nil
+}
+
+// newStore returns the store of format f at dir without touching the
+// filesystem: it holds nothing until Open loads it or create makes it.
+func (f Format) newStore(dir string, cache int64) (*Store, error) {
+	if f != SHA1 && f != SHA256 {
+		return nil, fmt.Errorf("unknown object format %d", f)
 	}
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return nil, fmt.Errorf("open store %s: %w", dir, err)
 	}
+	s := &Store{Format: f, packs: newPackSet(filepath.Join(dir, "packs"), f), objects: filepath.Join(dir, "objects"), tmp: filepath.Join(dir, "tmp"), epochAt: filepath.Join(dir, "epoch"), roots: map[OID]time.Time{}, cache: newBlobCache(cache)}
+	s.trees.format = f
 	s.nonce = strconv.Itoa(os.Getpid()) + "-" + hex.EncodeToString(b[:])
+	return s, nil
+}
+
+// prepare makes the directories of the store, first recording the format of
+// a new or interrupted SHA-256 store durably, so a crash never leaves objects
+// in a directory that reads as SHA-1. It refuses a directory of the other
+// format.
+func (s *Store) prepare() error {
+	dir := filepath.Dir(s.objects)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	format, known, whole, err := readFormat(dir)
+	switch {
+	case err != nil:
+		return err
+	case known && format != s.Format && s.Format == SHA256:
+		return fmt.Errorf("cannot initialize SHA-256 in nonempty store %s", dir)
+	case known && format != s.Format:
+		return fmt.Errorf("incompatible object format in %s", dir)
+	case s.Format == SHA256 && !whole:
+		if err := writeMarker(dir); err != nil {
+			return err
+		}
+	}
+	for _, sub := range []string{s.tmp, s.packs.dir} {
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			return fmt.Errorf("open store %s: %w", dir, err)
+		}
+	}
+	for i := range 256 {
+		if err := os.MkdirAll(filepath.Join(s.objects, fmt.Sprintf("%02x", i)), 0o755); err != nil {
+			return fmt.Errorf("open store %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+// sha256Marker is the content of a SHA-256 store's format file; a SHA-1
+// store has none.
+const sha256Marker = "sha256\n"
+
+// readFormat reports the format the contents of dir fix, known false when it
+// is missing or empty: SHA-256 when it has a format file, SHA-1 when it holds
+// anything else. The format file is written before anything else, so one an
+// interrupted initialization left empty or partial reads as SHA-256 with
+// whole false, but only alone: beside other content it proves nothing, and
+// the directory is refused. A staging file without a format file is removed.
+func readFormat(dir string) (format Format, known, whole bool, err error) {
+	marker := filepath.Join(dir, "format")
+	data, err := os.ReadFile(marker)
+	switch {
+	case err == nil && string(data) == sha256Marker:
+		return SHA256, true, true, nil
+	case err == nil && !bytes.HasPrefix([]byte(sha256Marker), data):
+		return SHA1, false, false, fmt.Errorf("incompatible object format in %s", dir)
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return SHA1, false, false, err
+	}
+	partial := err == nil
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return SHA1, false, false, err
+	}
+	for _, e := range entries {
+		if e.Name() == "format" || e.Name() == "format.tmp" {
+			continue
+		}
+		if partial {
+			return SHA1, false, false, fmt.Errorf("incompatible object format in %s", dir)
+		}
+		return SHA1, true, true, nil
+	}
+	if partial {
+		return SHA256, true, false, nil
+	}
+	return SHA1, false, false, removeFile(marker + ".tmp")
+}
+
+// writeMarker durably records dir as a SHA-256 store, replacing a format file
+// an interrupted initialization left incomplete.
+func writeMarker(dir string) error {
+	marker := filepath.Join(dir, "format")
+	// Windows will not rename over a read-only file, as an incomplete one may be.
+	if err := os.Chmod(marker, 0o644); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	err := createAtomic(marker, func(f *os.File) error {
+		_, err := f.WriteString(sha256Marker)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return durable.Dir(dir)
+}
+
+// loadEpoch reads the persisted epoch, or starts a new one when it is missing
+// or damaged; s.mu must be held exclusively (or the store not yet shared).
+func (s *Store) loadEpoch() error {
 	if data, err := os.ReadFile(s.epochAt); err == nil && len(data) == 32 {
 		s.epoch = string(data)
-	} else if err := s.renewEpoch(); err != nil {
-		return nil, fmt.Errorf("open store %s: %w", dir, err)
+		return nil
 	}
-	return s, nil
+	return s.renewEpoch()
+}
+
+// create makes the directories of a sibling OpenPair did not find, for the
+// write that first needs them; a failed attempt leaves the next write to try
+// again. Until then the store holds nothing, and reads, Hold, Epoch and
+// Sweep leave the filesystem alone.
+func (s *Store) create() error {
+	if s.created.Load() {
+		return nil
+	}
+	s.createMu.Lock()
+	defer s.createMu.Unlock()
+	if s.created.Load() {
+		return nil
+	}
+	if err := s.prepare(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	err := s.loadEpoch()
+	s.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("open store %s: %w", filepath.Dir(s.objects), err)
+	}
+	s.created.Store(true)
+	return nil
 }
 
 // Epoch names the period since objects were last removed: an object known stored
 // while Epoch returned a value is still stored while it returns the same value.
 // A store whose epoch file is lost starts a new epoch, invalidating that knowledge.
 func (s *Store) Epoch() string {
+	s.lockEpoch()
+	defer s.unlockEpoch()
+	return s.epochLocked()
+}
+
+// lockEpoch holds the epochs of a pair, since a mixed tree depends on both,
+// taking the lead store's first, as Sweep does.
+func (s *Store) lockEpoch() {
+	s = s.lead()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	if s.other != nil {
+		s.other.mu.RLock()
+	}
+}
+
+// unlockEpoch releases what lockEpoch holds.
+func (s *Store) unlockEpoch() {
+	s = s.lead()
+	if s.other != nil {
+		s.other.mu.RUnlock()
+	}
+	s.mu.RUnlock()
+}
+
+func (s *Store) epochLocked() string {
+	if s.other != nil {
+		return s.epoch + s.other.epoch
+	}
 	return s.epoch
 }
 
@@ -177,6 +460,7 @@ func (s *Store) Epoch() string {
 // found stored meanwhile stay stored, and the epoch stays the same; it waits for
 // a running or waiting Sweep first. A goroutine must not Hold twice at once.
 func (s *Store) Hold() (release func()) {
+	s = s.lead()
 	s.holds.RLock()
 	return sync.OnceFunc(s.holds.RUnlock)
 }
@@ -213,22 +497,30 @@ func (s *Store) renewEpoch() error {
 	return nil
 }
 
-// HashBytes returns the git id of data as an object of kind ("blob" or "tree").
-func HashBytes(kind string, data []byte) OID {
-	h := newHash(kind, int64(len(data)))
+// HashBytes returns the SHA-1 git id of data as an object of kind ("blob" or "tree").
+func HashBytes(kind string, data []byte) OID { return SHA1.HashBytes(kind, data) }
+
+// HashBytes computes a Git object name in f.
+func (f Format) HashBytes(kind string, data []byte) OID {
+	h := f.newHash(kind, int64(len(data)))
 	h.Write(data)
 	return sumOID(h)
 }
 
-// HashFile computes the blob id of a regular file's content by streaming it (no store write).
+// HashFile computes the SHA-1 blob id of a regular file's content by streaming it (no store write).
 // It fails rather than return a torn id if the file's length changes while it is read.
 func HashFile(path string) (OID, int64, error) {
+	return SHA1.HashFile(path)
+}
+
+// HashFile streams a regular file into a native blob name.
+func (format Format) HashFile(path string) (OID, int64, error) {
 	f, size, _, err := OpenRegular(path)
 	if err != nil {
 		return "", 0, fmt.Errorf("hash %s: %w", path, err)
 	}
 	defer f.Close()
-	id, size, err := hashOpen(f, size)
+	id, size, err := format.hashOpen(f, size)
 	if err != nil {
 		return "", 0, fmt.Errorf("hash %s: %w", path, err)
 	}
@@ -236,8 +528,13 @@ func HashFile(path string) (OID, int64, error) {
 }
 
 // newHash starts a git object hash by writing its "<kind> <size>\x00" header.
-func newHash(kind string, size int64) hash.Hash {
-	h := sha1.New()
+func (f Format) newHash(kind string, size int64) hash.Hash {
+	var h hash.Hash
+	if f == SHA256 {
+		h = sha256.New()
+	} else {
+		h = sha1.New()
+	}
 	h.Write([]byte(kind + " " + strconv.FormatInt(size, 10) + "\x00"))
 	return h
 }
@@ -246,8 +543,8 @@ func newHash(kind string, size int64) hash.Hash {
 func sumOID(h hash.Hash) OID { return OID(hex.EncodeToString(h.Sum(nil))) }
 
 // hashOpen streams an open regular file into a blob id, requiring exactly the size fstat reported.
-func hashOpen(f *os.File, size int64) (OID, int64, error) {
-	h := newHash("blob", size)
+func (format Format) hashOpen(f *os.File, size int64) (OID, int64, error) {
+	h := format.newHash("blob", size)
 	n, err := io.Copy(h, io.NewSectionReader(f, 0, size))
 	if err != nil {
 		return "", 0, err
@@ -280,7 +577,7 @@ func (memReader) Close() error { return nil }
 // object, which callers may clone, an in-memory reader for a packed or
 // resident one. Views and peers call it to serve object content.
 func (s *Store) Open(id OID) (Reader, error) {
-	if !id.Valid() {
+	if s = s.route(id); s == nil {
 		return nil, fmt.Errorf("open object %q: malformed id", id)
 	}
 	if data, ok := s.cache.get(id); ok {
@@ -307,7 +604,7 @@ func (s *Store) Open(id OID) (Reader, error) {
 // (which may just be a cache hit). A delta can depend on a loose base;
 // manifests and their chunks are packed. Only the active pack is unsealed.
 func (s *Store) SyncBlob(id OID) error {
-	if !id.Valid() {
+	if s = s.route(id); s == nil {
 		return fmt.Errorf("sync object %q: malformed id", id)
 	}
 	s.mu.RLock() // no sweep may move the backing during the barrier
@@ -362,7 +659,7 @@ func (s *Store) SyncBlob(id OID) error {
 // Size returns the content length of stored object id without reading it, for
 // callers that announce sizes (peer offers) before serving content.
 func (s *Store) Size(id OID) (int64, error) {
-	if !id.Valid() {
+	if s = s.route(id); s == nil {
 		return 0, fmt.Errorf("size of object %q: malformed id", id)
 	}
 	if e, ok := s.packs.lookup(rawOf(id)); ok {
@@ -377,7 +674,7 @@ func (s *Store) Size(id OID) (int64, error) {
 			if current.flags&frameManifest == 0 {
 				return int64(current.raw), nil
 			}
-			_, size, err := parseManifest(frame[frameHeader:])
+			_, size, err := s.parseManifest(frame[s.header():])
 			return size, err
 		}
 		return int64(e.raw), nil
@@ -391,7 +688,7 @@ func (s *Store) Size(id OID) (int64, error) {
 
 // Has reports whether the object id is present in the store.
 func (s *Store) Has(id OID) bool {
-	if !id.Valid() {
+	if s = s.route(id); s == nil {
 		return false
 	}
 	if _, ok := s.packs.lookup(rawOf(id)); ok {
@@ -403,7 +700,7 @@ func (s *Store) Has(id OID) bool {
 
 // ReadBlob returns the content of the stored object id in a slice the caller owns.
 func (s *Store) ReadBlob(id OID) ([]byte, error) {
-	if !id.Valid() {
+	if s = s.route(id); s == nil {
 		return nil, fmt.Errorf("read object %q: malformed id", id)
 	}
 	if data, ok := s.cache.get(id); ok {
@@ -419,7 +716,7 @@ func (s *Store) ReadBlob(id OID) ([]byte, error) {
 // CloneBlob materializes a stored blob at the new path dst with mode: a loose
 // object is cloned (else copied), a packed one written out.
 func (s *Store) CloneBlob(id OID, dst string, mode os.FileMode) error {
-	if !id.Valid() {
+	if s = s.route(id); s == nil {
 		return fmt.Errorf("clone object %q: malformed id", id)
 	}
 	if e, ok := s.packs.lookup(rawOf(id)); ok && e.flags&frameManifest != 0 {
@@ -502,7 +799,7 @@ func (s *Store) putFile(path string, chunks bool) (OID, int64, error) {
 			return "", 0, fmt.Errorf("store %s: %w", path, err)
 		}
 		if whole {
-			id := HashBytes("blob", data)
+			id := s.HashBytes("blob", data)
 			if err := s.putObject(id, data, nil, false); err != nil {
 				return "", 0, fmt.Errorf("store %s: %w", path, err)
 			}
@@ -513,12 +810,15 @@ func (s *Store) putFile(path string, chunks bool) (OID, int64, error) {
 			return "", 0, fmt.Errorf("store %s: %w", path, err)
 		}
 	}
+	if err := s.create(); err != nil {
+		return "", 0, fmt.Errorf("store %s: %w", path, err)
+	}
 	stage := s.stageName()
 	defer s.staging.Delete(stage)
 	var id OID
 	err = errors.ErrUnsupported
 	if _, no := s.noReflink.Load(dev); !chunks && !no && size > cloneFile {
-		id, size, err = stageClone(in, stage)
+		id, size, err = s.stageClone(in, stage)
 		if err == nil {
 			s.reflink.Store(dev, struct{}{})
 		}
@@ -528,7 +828,7 @@ func (s *Store) putFile(path string, chunks bool) (OID, int64, error) {
 	}
 	copied := errors.Is(err, errors.ErrUnsupported)
 	if copied {
-		id, size, err = stageCopy(in, size, stage)
+		id, size, err = s.stageCopy(in, size, stage)
 	}
 	if err != nil {
 		removeFile(stage)
@@ -547,7 +847,7 @@ func (s *Store) putFile(path string, chunks bool) (OID, int64, error) {
 
 // stageClone clones in to the new staging file stage, dated now, and hashes the
 // clone; errors.ErrUnsupported means stage was not created.
-func stageClone(in *os.File, stage string) (OID, int64, error) {
+func (format Format) stageClone(in *os.File, stage string) (OID, int64, error) {
 	if err := clone.Reflink(in, stage, objectPerm); err != nil {
 		return "", 0, err
 	}
@@ -565,7 +865,7 @@ func stageClone(in *os.File, stage string) (OID, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	return hashOpen(staged, info.Size())
+	return format.hashOpen(staged, info.Size())
 }
 
 // readSmall reads in to its end into buf, reporting whether the whole file fit.
@@ -594,12 +894,12 @@ var copyBuffers = sync.Pool{New: func() any { b := make([]byte, 128<<10); return
 // stageCopy reads in to its end once, writing the new staging file stage and
 // hashing as a blob of size bytes. When the read count differs (the file changed
 // while it was read), the staged bytes are hashed again under their own size.
-func stageCopy(in *os.File, size int64, stage string) (OID, int64, error) {
+func (format Format) stageCopy(in *os.File, size int64, stage string) (OID, int64, error) {
 	out, err := os.OpenFile(stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL, objectPerm)
 	if err != nil {
 		return "", 0, err
 	}
-	h := newHash("blob", size)
+	h := format.newHash("blob", size)
 	bp := copyBuffers.Get().(*[]byte)
 	defer copyBuffers.Put(bp)
 	buf := *bp
@@ -635,13 +935,13 @@ func stageCopy(in *os.File, size int64, stage string) (OID, int64, error) {
 		return "", 0, err
 	}
 	defer staged.Close()
-	return hashOpen(staged, n)
+	return format.hashOpen(staged, n)
 }
 
 // PutBytes stores data as a blob and returns its id; a small blob also becomes
 // resident in the cache (copied, so the caller may reuse data).
 func (s *Store) PutBytes(data []byte) (OID, error) {
-	id, err := s.putData("blob", HashBytes("blob", data), data)
+	id, err := s.putData("blob", s.HashBytes("blob", data), data)
 	if err != nil {
 		return "", fmt.Errorf("store blob: %w", err)
 	}
@@ -665,6 +965,9 @@ func (s *Store) putData(kind string, id OID, data []byte) (OID, error) {
 // keep and tree are recorded as publish does. Data of up to cloneFile bytes is
 // packed, compressed before any lock is taken.
 func (s *Store) putObject(id OID, data, keep []byte, tree bool) error {
+	if err := s.create(); err != nil {
+		return err
+	}
 	if s.touch(id, keep, tree) {
 		return nil
 	}
@@ -820,10 +1123,12 @@ const treeGeneration = 1 << 15
 
 // treeSet remembers recently stored trees within a fixed bound: a full
 // generation becomes the old one, dropping the generation before. Forgetting
-// a tree only costs Build a freshness touch.
+// a tree only costs Build a freshness touch. Ids take the width of format,
+// the store's.
 type treeSet struct {
+	format   Format
 	mu       sync.Mutex
-	cur, old map[rawID]struct{}
+	cur, old idMap[struct{}]
 }
 
 // add remembers id.
@@ -831,10 +1136,10 @@ func (t *treeSet) add(id rawID) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.cur == nil {
-		t.cur = map[rawID]struct{}{}
+		t.cur = newIDMap[struct{}](t.format)
 	}
-	t.cur[id] = struct{}{}
-	if len(t.cur) >= treeGeneration {
+	t.cur.set(id, struct{}{})
+	if t.cur.len() >= treeGeneration {
 		t.old, t.cur = t.cur, nil
 	}
 }
@@ -843,8 +1148,8 @@ func (t *treeSet) add(id rawID) {
 func (t *treeSet) has(id rawID) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	_, cur := t.cur[id]
-	_, old := t.old[id]
+	_, cur := lookupID(t.cur, id)
+	_, old := lookupID(t.old, id)
 	return cur || old
 }
 
@@ -858,9 +1163,9 @@ func (t *treeSet) clear() {
 // register records root as just built and so kept by Sweep, unless the epoch is
 // no longer epoch: objects found stored during it may since have been removed.
 func (s *Store) register(root OID, epoch string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.epoch != epoch {
+	s.lockEpoch()
+	defer s.unlockEpoch()
+	if s.epochLocked() != epoch {
 		return false
 	}
 	s.rootsMu.Lock()

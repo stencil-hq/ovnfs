@@ -29,6 +29,8 @@ type Session struct {
 	fr   *frameReader
 	done chan struct{}
 
+	version uint32
+
 	mu          sync.Mutex
 	replied     bool
 	leaving     bool // Close was called: whatever ends the link now is a clean close
@@ -43,6 +45,7 @@ type Session struct {
 	pullHandler func(context.Context, store.OID) (Pulled, error)
 	pull        *remotePull
 	pushHandler func() []Want
+	pushRoute   func([]Want) (*Session, error)
 	pushes      map[uint32]context.CancelFunc // running pushes by tag
 
 	// outbox feeds the writer goroutine so Fetch never blocks on the stream.
@@ -93,7 +96,8 @@ var settled = func() *call {
 
 // Accept reads the offer from a new link stream; blobs fetched later land in st.
 // An offer of another protocol version or a malformed offer is refused on the
-// stream and returned as an error; conn is closed on any error.
+// stream, in the offer's version when this side speaks it, and returned as an
+// error; conn is closed on any error.
 func Accept(conn io.ReadWriteCloser, st *store.Store) (*Session, Offer, error) {
 	fr := newFrameReader(conn)
 	_, p, err := fr.next(frameOffer)
@@ -101,32 +105,42 @@ func Accept(conn io.ReadWriteCloser, st *store.Store) (*Session, Offer, error) {
 		conn.Close()
 		return nil, Offer{}, fmt.Errorf("read offer: %w", err)
 	}
-	body, err := checkHello(p, "source")
+	version, body, err := checkHello(p, "source")
+	var o Offer
 	if err == nil {
-		var o Offer
-		if o, err = decodeOffer(body); err == nil {
-			s := &Session{
-				conn:       conn,
-				st:         st,
-				fr:         fr,
-				done:       make(chan struct{}),
-				inflight:   map[store.OID]*call{},
-				transfers:  map[uint32]*transfer{},
-				searches:   map[uint32]*searchCall{},
-				pushes:     map[uint32]context.CancelFunc{},
-				wake:       make(chan struct{}, 1),
-				writerDone: make(chan struct{}),
-			}
-			return s, o, nil
+		o, err = decodeOffer(body)
+	}
+	if err == nil {
+		if need := o.version(); need != version {
+			err = fmt.Errorf("offer requires link protocol version %d", need)
 		}
 	}
-	writeAnswer(conn, answer{Error: err.Error()})
+	if err == nil {
+		s := &Session{
+			version:    version,
+			conn:       conn,
+			st:         st,
+			fr:         fr,
+			done:       make(chan struct{}),
+			inflight:   map[store.OID]*call{},
+			transfers:  map[uint32]*transfer{},
+			searches:   map[uint32]*searchCall{},
+			pushes:     map[uint32]context.CancelFunc{},
+			wake:       make(chan struct{}, 1),
+			writerDone: make(chan struct{}),
+		}
+		return s, o, nil
+	}
+	if version == 0 {
+		version = Version
+	}
+	writeAnswer(conn, version, answer{Error: err.Error()})
 	conn.Close()
 	return nil, Offer{}, err
 }
 
 // writeAnswer sends the remote's handshake frame.
-func writeAnswer(w io.Writer, a answer) error {
+func writeAnswer(w io.Writer, version uint32, a answer) error {
 	if len(a.Error) > maxMessage {
 		a.Error = string(clip(a.Error))
 	}
@@ -134,7 +148,7 @@ func writeAnswer(w io.Writer, a answer) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(frame(frameAnswer, hello(), body))
+	_, err = w.Write(frame(frameAnswer, hello(version), body))
 	return err
 }
 
@@ -155,6 +169,16 @@ func (s *Session) SetPushHandler(fn func() []Want) {
 	s.pushHandler = fn
 }
 
+// SetPushRoute configures which session fetches a push batch whose ids this
+// session's protocol version cannot carry: fn returns one that can, or the
+// reason none can. It must be called before Reply; without it such a push
+// fails.
+func (s *Session) SetPushRoute(fn func([]Want) (*Session, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pushRoute = fn
+}
+
 // Reply sends the acceptance and starts serving fetches; Refuse sends err's message and closes.
 func (s *Session) Reply(a Accepted) error {
 	s.mu.Lock()
@@ -163,7 +187,7 @@ func (s *Session) Reply(a Accepted) error {
 		return errors.New("reply: link already answered or closed")
 	}
 	s.mu.Unlock()
-	if err := writeAnswer(s.conn, answer{Accepted: &a}); err != nil {
+	if err := writeAnswer(s.conn, s.version, answer{Accepted: &a}); err != nil {
 		err = fmt.Errorf("reply: %w", err)
 		s.end(err)
 		return err
@@ -187,7 +211,7 @@ func (s *Session) Refuse(err error) error {
 		return errors.New("refuse: link already answered or closed")
 	}
 	s.mu.Unlock()
-	werr := writeAnswer(s.conn, answer{Error: err.Error()})
+	werr := writeAnswer(s.conn, s.version, answer{Error: err.Error()})
 	s.end(nil)
 	if werr != nil {
 		return fmt.Errorf("refuse: %w", werr)
@@ -195,7 +219,7 @@ func (s *Session) Refuse(err error) error {
 	return nil
 }
 
-// Fetch makes every wanted blob present in st. Ids already in st are skipped, ids already in flight (from any caller) are waited for, not requested twice. Fails when the link ends, ctx is done, or the source cannot produce a blob (the source's error message is kept). A blob whose bytes do not hash to its id is an error, never stored.
+// Fetch makes every wanted blob present in st. Ids already in st are skipped, ids already in flight (from any caller) are waited for, not requested twice. Fails when a want's id is one Carries refuses, the link ends, ctx is done, or the source cannot produce a blob (the source's error message is kept). A blob whose bytes do not hash to its id is an error, never stored.
 // A Fetch abandoned by ctx leaves its blobs in flight; they still land in st.
 func (s *Session) Fetch(ctx context.Context, wants []Want) error {
 	return s.fetch(ctx, wants, nil)
@@ -204,13 +228,8 @@ func (s *Session) Fetch(ctx context.Context, wants []Want) error {
 // fetch is Fetch calling landed, unless nil, once for each want as its blob is
 // present: first those already stored, then the rest in want order.
 func (s *Session) fetch(ctx context.Context, wants []Want, landed func(Want)) error {
-	for _, w := range wants {
-		if !w.ID.Valid() {
-			return fmt.Errorf("fetch %s: malformed id %q", w.Path, w.ID)
-		}
-		if len(w.Path) > maxPathHint {
-			return fmt.Errorf("fetch %s: path longer than %d bytes", w.ID, maxPathHint)
-		}
+	if err := s.checkWants("fetch", wants); err != nil {
+		return err
 	}
 	missing := make([]Want, 0, len(wants))
 	for _, w := range wants {
@@ -256,7 +275,7 @@ func (s *Session) fetch(ctx context.Context, wants []Want, landed func(Want)) er
 	}
 	s.mu.Unlock()
 	if len(reqs) > 0 {
-		s.post(encodeRequests(reqs)...)
+		s.post(encodeRequests(reqs, s.version == Version)...)
 	}
 	for i, c := range calls {
 		select {
@@ -269,6 +288,35 @@ func (s *Session) fetch(ctx context.Context, wants []Want, landed func(Want)) er
 			}
 		case <-ctx.Done():
 			return fmt.Errorf("fetch %s (%s): %w", missing[i].Path, missing[i].ID, ctx.Err())
+		}
+	}
+	return nil
+}
+
+// Carries reports whether this session's protocol version can request every
+// want's id: a version 5 session, offered SHA-1 content alone, carries SHA-1
+// ids only.
+func (s *Session) Carries(wants []Want) bool {
+	for _, w := range wants {
+		if !carries(s.version == Version, w.ID) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkWants refuses, before anything is framed, wants with a malformed id,
+// an id this session's protocol version cannot carry, or an overlong path
+// hint; op names the request in the error.
+func (s *Session) checkWants(op string, wants []Want) error {
+	for _, w := range wants {
+		switch {
+		case !w.ID.Valid():
+			return fmt.Errorf("%s %s: malformed id %q", op, w.Path, w.ID)
+		case !carries(s.version == Version, w.ID):
+			return fmt.Errorf("%s %s (%s): link protocol version %d carries SHA-1 ids only", op, w.Path, w.ID, s.version)
+		case len(w.Path) > maxPathHint:
+			return fmt.Errorf("%s %s: path longer than %d bytes", op, w.ID, maxPathHint)
 		}
 	}
 	return nil
@@ -462,7 +510,7 @@ func (s *Session) receive() error {
 				return fmt.Errorf("protocol error: stream %d announces %d bytes", t.tag, size)
 			}
 			t.begun, t.size = true, int64(size)
-			if t.w, err = s.st.NewBlobWriter(t.size); err != nil {
+			if t.w, err = s.st.For(t.id.Format()).NewBlobWriter(t.size); err != nil {
 				s.settle(t, fmt.Errorf("stage blob: %w", err))
 			}
 			if err := s.absorb(t, p[12:]); err != nil {
@@ -493,6 +541,9 @@ func (s *Session) request(typ byte, body []byte) error {
 	size := 4
 	if typ == framePull {
 		size += 20
+		if s.version == Version && len(body) == 36 {
+			size += 12
+		}
 	}
 	if len(body) != size {
 		return fmt.Errorf("protocol error: invalid %q request", typ)
@@ -571,7 +622,7 @@ func (s *Session) startPush(tag uint32) error {
 		s.post(frame(typ, append([][]byte{binary.BigEndian.AppendUint32(nil, tag)}, parts...)...))
 	}
 	s.mu.Lock()
-	fn := s.pushHandler
+	fn, route := s.pushHandler, s.pushRoute
 	if s.pushes[tag] != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("protocol error: push %d is already running", tag)
@@ -586,7 +637,7 @@ func (s *Session) startPush(tag uint32) error {
 	s.mu.Unlock()
 	go func() {
 		defer cancel()
-		pushed, err := s.push(ctx, fn(), func(p Pushed) { answer(framePushing, appendPushed(nil, p)) })
+		pushed, err := s.push(ctx, fn(), route, func(p Pushed) { answer(framePushing, appendPushed(nil, p)) })
 		s.mu.Lock()
 		delete(s.pushes, tag)
 		s.mu.Unlock()
@@ -604,8 +655,9 @@ func (s *Session) startPush(tag uint32) error {
 // push fetches wants in batches of at most pushBatchBlobs blobs and
 // pushBatchBytes bytes (a larger blob alone), stopping at the first failure.
 // It reports the totals before fetching, then progress at most every
-// pushReport as blobs land.
-func (s *Session) push(ctx context.Context, wants []Want, report func(Pushed)) (Pushed, error) {
+// pushReport as blobs land. A batch whose ids this session cannot carry goes
+// through the session route names, when there is a route.
+func (s *Session) push(ctx context.Context, wants []Want, route func([]Want) (*Session, error), report func(Pushed)) (Pushed, error) {
 	var p Pushed
 	for _, w := range wants {
 		p.TotalBlobs++
@@ -627,7 +679,14 @@ func (s *Session) push(ctx context.Context, wants []Want, report func(Pushed)) (
 			size += wants[n].Size
 			n++
 		}
-		if err := s.fetch(ctx, wants[:n], landed); err != nil {
+		via := s
+		if route != nil && !s.Carries(wants[:n]) {
+			var err error
+			if via, err = route(wants[:n]); err != nil {
+				return p, err
+			}
+		}
+		if err := via.fetch(ctx, wants[:n], landed); err != nil {
 			return p, err
 		}
 		wants = wants[n:]
@@ -686,7 +745,10 @@ func (s *Session) streamPull(r *remotePull, p Pulled) error {
 		if !ok {
 			return fmt.Errorf("pull snapshot has invalid blob id %q", id)
 		}
-		header := binary.BigEndian.AppendUint64(raw[:], uint64(len(data)))
+		if !carries(s.version == Version, id) {
+			return fmt.Errorf("pull snapshot blob %s needs link protocol version %d", id, Version)
+		}
+		header := binary.BigEndian.AppendUint64(raw, uint64(len(data)))
 		if err := s.sendPull(r, frameBlob, header); err != nil {
 			return err
 		}

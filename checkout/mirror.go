@@ -12,7 +12,7 @@ import (
 
 // mirror is where an attached checkout's committed content comes from when this
 // machine can reach the source's git upstream: one shallow, bare repository
-// (<state>/mirror.git) into which the commits remote bases name
+// per object format into which the commits remote bases name
 // (base.Remote.Origins) are fetched in the background. Reads use the link until
 // a commit has arrived, and for anything no fetched commit holds: dirty and
 // untracked files, or every file when this machine lacks the credentials.
@@ -26,15 +26,19 @@ type mirror struct {
 	fetchMu sync.Mutex // fetches share the repository's shallow file
 
 	mu      sync.RWMutex
-	repo    *git.Repo // nil until the first origin is wanted
-	objects *git.Objects
-	blobs   map[store.OID]struct{} // every blob of every fetched commit
-	commits map[string]bool        // fetched, or being fetched
+	repos   map[store.Format]*git.Repo // one per object format
+	objects map[store.Format]*git.Objects
+	blobs   map[store.OID]struct{}
+	commits map[string]bool // fetched, or being fetched
 }
 
 func newMirror(dir string, fault func(string)) *mirror {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &mirror{dir: dir, fault: fault, ctx: ctx, cancel: cancel, blobs: map[store.OID]struct{}{}, commits: map[string]bool{}}
+	return &mirror{
+		dir: dir, fault: fault, ctx: ctx, cancel: cancel,
+		repos: map[store.Format]*git.Repo{}, objects: map[store.Format]*git.Objects{},
+		blobs: map[store.OID]struct{}{}, commits: map[string]bool{},
+	}
 }
 
 // want starts fetching each origin's commit unless it is fetched or on its way.
@@ -63,22 +67,38 @@ func (m *mirror) want(origins []git.Origin) {
 
 // load fetches o's commit if needed and indexes its blobs.
 func (m *mirror) load(o git.Origin) error {
-	repo, err := m.open()
-	if err != nil {
-		return err
-	}
 	m.fetchMu.Lock()
+	defer m.fetchMu.Unlock()
+	format := store.OID(o.Commit).Format()
+	repo := m.repos[format]
+	if repo == nil {
+		var err error
+		repo, err = git.InitBare(filepath.Clean(m.dir), o.Commit)
+		if err != nil {
+			return err
+		}
+		m.repos[format] = repo
+	}
 	have, err := repo.HasOrigin(m.ctx, o.Commit)
 	if err == nil && !have {
 		err = repo.FetchOrigin(m.ctx, o)
 	}
-	m.fetchMu.Unlock()
 	if err != nil {
 		return err
 	}
 	entries, err := repo.LsTree(m.ctx, o.Commit)
 	if err != nil {
 		return err
+	}
+	objects := m.objects[format]
+	if objects == nil {
+		objects, err = repo.Objects()
+		if err != nil {
+			return err
+		}
+		m.mu.Lock()
+		m.objects[format] = objects
+		m.mu.Unlock()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -88,21 +108,6 @@ func (m *mirror) load(o git.Origin) error {
 		}
 	}
 	return nil
-}
-
-// open creates the repository on first use, so a machine that never attaches
-// from a repository with an upstream never creates one.
-func (m *mirror) open() (*git.Repo, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.repo == nil {
-		repo, err := git.InitBare(filepath.Clean(m.dir))
-		if err != nil {
-			return nil, err
-		}
-		m.repo = repo
-	}
-	return m.repo, nil
 }
 
 // Has reports whether a fetched commit holds blob id.
@@ -115,21 +120,13 @@ func (m *mirror) Has(id store.OID) bool {
 
 // Blob reads blob id from the repository.
 func (m *mirror) Blob(id store.OID) ([]byte, error) {
-	m.mu.Lock()
-	if m.objects == nil {
-		if m.repo == nil {
-			m.mu.Unlock()
-			return nil, fmt.Errorf("git mirror has no repository")
-		}
-		objects, err := m.repo.Objects()
-		if err != nil {
-			m.mu.Unlock()
-			return nil, err
-		}
-		m.objects = objects
+	m.mu.RLock()
+	_, known := m.blobs[id]
+	objects := m.objects[id.Format()]
+	m.mu.RUnlock()
+	if !known {
+		return nil, fmt.Errorf("git mirror has no blob %s", id)
 	}
-	objects := m.objects
-	m.mu.Unlock()
 	return objects.Blob(string(id))
 }
 
@@ -141,7 +138,7 @@ func (m *mirror) close() {
 	m.pending.Wait()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.objects != nil {
-		m.objects.Close()
+	for _, objects := range m.objects {
+		objects.Close()
 	}
 }
