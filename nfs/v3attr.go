@@ -19,15 +19,36 @@ import (
 // whole size table in O(1) and releases the map memory to the GC.
 const sizeBucketBits = ident.Bits
 
+// sizeShards is the fixed power-of-2 shard count for maxReportedSizes and
+// clientReportedSizes so concurrent checkouts do not contend on one lock.
+const sizeShards = 64
+
+// sizeShardIndex mixes checkout slot bits and entry identity bits so distinct
+// checkouts accessing the same base file and parallel workers inside one
+// checkout spread uniformly across all shards.
+func sizeShardIndex(id uint64) uint64 {
+	h := id ^ (id >> sizeBucketBits)
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h & (sizeShards - 1)
+}
+
 // maxReportedSizes keeps a reconnect from forgetting a size another
 // connection has already reported. A file's size never decreases until
 // retire, after which clients see the file through new handles and its
 // history starts afresh.
 type maxReportedSizes struct {
-	mu      sync.Mutex
+	clock  atomic.Uint64
+	_      [120]byte // keep clock on its own cache line away from shards[0]
+	shards [sizeShards]maxSizeShard
+}
+
+type maxSizeShard struct {
+	mu      sync.RWMutex
 	retire  sync.Mutex // serializes generation changes, never held on a normal stat
-	clock   atomic.Uint64
 	buckets map[uint64]*sizeBucket
+	_       [88]byte // pad to 128 bytes to prevent false sharing across shards
 }
 
 type sizeBucket struct {
@@ -40,26 +61,53 @@ type reportedSize struct {
 	changed     uint64 // clock at the last change in the size clients may be told
 }
 
-// load returns id's recorded size fence; the caller holds mu.
+func (m *maxReportedSizes) shard(id uint64) *maxSizeShard {
+	return &m.shards[sizeShardIndex(id)]
+}
+
+// load returns id's recorded size fence safely from any caller.
 func (m *maxReportedSizes) load(id uint64) reportedSize {
-	if b := m.buckets[id>>sizeBucketBits]; b != nil {
+	sh := m.shard(id)
+	sh.mu.RLock()
+	r := sh.loadLocked(id)
+	sh.mu.RUnlock()
+	return r
+}
+
+// hasBucket reports whether any shard retains bucket bk.
+func (m *maxReportedSizes) hasBucket(bk uint64) bool {
+	for i := range m.shards {
+		sh := &m.shards[i]
+		sh.mu.RLock()
+		_, ok := sh.buckets[bk]
+		sh.mu.RUnlock()
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// loadLocked returns id's recorded size fence; the caller holds sh.mu (read or write).
+func (sh *maxSizeShard) loadLocked(id uint64) reportedSize {
+	if b := sh.buckets[id>>sizeBucketBits]; b != nil {
 		return b.entries[id]
 	}
 	return reportedSize{}
 }
 
-// store records a new size fence; the caller holds mu.
-func (m *maxReportedSizes) store(id uint64, r reportedSize) {
-	if m.buckets == nil {
-		m.buckets = make(map[uint64]*sizeBucket)
+// storeLocked records a new size fence; the caller holds sh.mu for writing.
+func (sh *maxSizeShard) storeLocked(clock *atomic.Uint64, id uint64, r reportedSize) {
+	if sh.buckets == nil {
+		sh.buckets = make(map[uint64]*sizeBucket)
 	}
 	bk := id >> sizeBucketBits
-	b := m.buckets[bk]
+	b := sh.buckets[bk]
 	if b == nil {
 		b = &sizeBucket{entries: make(map[uint64]reportedSize)}
-		m.buckets[bk] = b
+		sh.buckets[bk] = b
 	}
-	r.changed = m.clock.Add(1)
+	r.changed = clock.Add(1)
 	b.entries[id] = r
 	if len(b.entries) > b.peak {
 		b.peak = len(b.entries)
@@ -68,52 +116,58 @@ func (m *maxReportedSizes) store(id uint64, r reportedSize) {
 
 // forget removes a single removed file's size fence and shrinks sparse buckets.
 func (m *maxReportedSizes) forget(id uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	sh := m.shard(id)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 	bk := id >> sizeBucketBits
-	b := m.buckets[bk]
+	b := sh.buckets[bk]
 	if b == nil {
 		return
 	}
 	delete(b.entries, id)
-	m.shrinkLocked(bk, b)
+	sh.shrinkLocked(bk, b)
 }
 
 // retireRange drops every recorded size in [first, last], releasing whole
-// aligned buckets in O(1) so removed checkouts neither leak memory nor poison
-// reused checkout slots.
+// aligned buckets in O(1) per shard so removed checkouts neither leak memory
+// nor poison reused checkout slots.
 func (m *maxReportedSizes) retireRange(first, last uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if first > last || len(m.buckets) == 0 {
+	if first > last {
 		return
 	}
 	const mask = uint64(1)<<sizeBucketBits - 1
 	firstB, lastB := first>>sizeBucketBits, last>>sizeBucketBits
-	for bk, b := range m.buckets {
-		if bk < firstB || bk > lastB {
-			continue
-		}
-		bFirst := bk << sizeBucketBits
-		bLast := bFirst | mask
-		if first <= bFirst && bLast <= last {
-			delete(m.buckets, bk)
-			continue
-		}
-		for id := range b.entries {
-			if first <= id && id <= last {
-				delete(b.entries, id)
+	for i := range m.shards {
+		sh := &m.shards[i]
+		sh.mu.Lock()
+		if len(sh.buckets) != 0 {
+			for bk, b := range sh.buckets {
+				if bk < firstB || bk > lastB {
+					continue
+				}
+				bFirst := bk << sizeBucketBits
+				bLast := bFirst | mask
+				if first <= bFirst && bLast <= last {
+					delete(sh.buckets, bk)
+					continue
+				}
+				for id := range b.entries {
+					if first <= id && id <= last {
+						delete(b.entries, id)
+					}
+				}
+				sh.shrinkLocked(bk, b)
 			}
 		}
-		m.shrinkLocked(bk, b)
+		sh.mu.Unlock()
 	}
 }
 
 // shrinkLocked drops an empty bucket or compacts one that shrank far below its
 // peak, since Go maps do not release deleted bucket storage in place.
-func (m *maxReportedSizes) shrinkLocked(bk uint64, b *sizeBucket) {
+func (sh *maxSizeShard) shrinkLocked(bk uint64, b *sizeBucket) {
 	if len(b.entries) == 0 {
-		delete(m.buckets, bk)
+		delete(sh.buckets, bk)
 		return
 	}
 	if b.peak >= 1024 && len(b.entries) <= b.peak/4 {
@@ -127,10 +181,20 @@ func (m *maxReportedSizes) shrinkLocked(bk uint64, b *sizeBucket) {
 // clientReportedSizes lets only the connection that requested a truncate
 // observe the smaller size on the same handle.
 type clientReportedSizes struct {
+	shards [sizeShards]clientSizeShard
+}
+
+type clientSizeShard struct {
+	active  atomic.Int32 // len(byID) + len(pending), maintained under mu
 	mu      sync.Mutex
 	changed *sync.Cond
 	byID    map[uint64]requestedSize
 	pending map[uint64]bool
+	_       [24]byte // pad to 64 bytes
+}
+
+func (cs *clientSizeShard) syncActiveLocked() {
+	cs.active.Store(int32(len(cs.byID) + len(cs.pending)))
 }
 
 type requestedSize struct{ size, epoch uint64 }
@@ -147,18 +211,68 @@ const (
 // completed truncate must not restore the old high-water mark; equally, an
 // older GETATTR overtaken by a growing WRITE is not evidence of shrinkage.
 func (s *clientReportedSizes) check(m *maxReportedSizes, id, size, sampled uint64) sizeCheck {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.wait(id)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r := m.load(id)
+	idx := sizeShardIndex(id)
+	cs := &s.shards[idx]
+	ms := &m.shards[idx]
+
+	// Lock-free client fast path: when this connection has no truncate
+	// override or pending resize in this shard, validate and grow the shared
+	// high-water mark directly without taking cs.mu. Re-checking cs.active
+	// inside ms.mu pairs with begin()'s ms.mu fence so an in-flight fast-path
+	// check cannot race past a pending resize.
+	if cs.active.Load() == 0 {
+		ms.mu.RLock()
+		if cs.active.Load() == 0 {
+			r := ms.loadLocked(id)
+			if r.changed > sampled {
+				ms.mu.RUnlock()
+				return sizeRaced
+			}
+			if size == r.size {
+				ms.mu.RUnlock()
+				return sizeCurrent
+			}
+			ms.mu.RUnlock()
+
+			if size > r.size {
+				ms.mu.Lock()
+				if cs.active.Load() == 0 {
+					r = ms.loadLocked(id)
+					if r.changed > sampled {
+						ms.mu.Unlock()
+						return sizeRaced
+					}
+					if size == r.size {
+						ms.mu.Unlock()
+						return sizeCurrent
+					}
+					if size > r.size {
+						r.size = size
+						ms.storeLocked(&m.clock, id, r)
+						ms.mu.Unlock()
+						return sizeCurrent
+					}
+				}
+				ms.mu.Unlock()
+			}
+		} else {
+			ms.mu.RUnlock()
+		}
+	}
+
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.waitLocked(id)
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	r := ms.loadLocked(id)
 	floor := r.size
-	if req, ok := s.byID[id]; ok {
+	if req, ok := cs.byID[id]; ok {
 		if req.epoch == r.epoch {
 			floor = req.size
 		} else {
-			delete(s.byID, id)
+			delete(cs.byID, id)
+			cs.syncActiveLocked()
 		}
 	}
 	switch {
@@ -169,77 +283,108 @@ func (s *clientReportedSizes) check(m *maxReportedSizes, id, size, sampled uint6
 	case size < floor:
 		return sizeShrank
 	case size < r.size:
-		s.byID[id] = requestedSize{size, r.epoch}
+		cs.byID[id] = requestedSize{size, r.epoch}
+		cs.syncActiveLocked()
 	default:
 		r.size = size
-		delete(s.byID, id)
+		if _, had := cs.byID[id]; had {
+			delete(cs.byID, id)
+			cs.syncActiveLocked()
+		}
 	}
-	m.store(id, r)
+	ms.storeLocked(&m.clock, id, r)
 	return sizeCurrent
 }
 
-func (s *clientReportedSizes) wait(id uint64) {
-	for s.pending[id] {
-		if s.changed == nil {
-			s.changed = sync.NewCond(&s.mu)
+func (cs *clientSizeShard) waitLocked(id uint64) {
+	for cs.pending[id] {
+		if cs.changed == nil {
+			cs.changed = sync.NewCond(&cs.mu)
 		}
-		s.changed.Wait()
+		cs.changed.Wait()
 	}
 }
 
-func (s *clientReportedSizes) begin(id uint64) {
-	s.mu.Lock()
-	for s.pending[id] {
-		if s.changed == nil {
-			s.changed = sync.NewCond(&s.mu)
-		}
-		s.changed.Wait()
+func (s *clientReportedSizes) begin(m *maxReportedSizes, id uint64) {
+	cs := &s.shards[sizeShardIndex(id)]
+	cs.mu.Lock()
+	cs.waitLocked(id)
+	if cs.pending == nil {
+		cs.pending = make(map[uint64]bool)
 	}
-	if s.pending == nil {
-		s.pending = make(map[uint64]bool)
-	}
-	s.pending[id] = true
-	s.mu.Unlock()
+	cs.pending[id] = true
+	cs.syncActiveLocked()
+	// Fence against in-flight lock-free check() callers holding ms.mu so no
+	// fast-path check can observe cs.active == 0 after begin() returns.
+	ms := m.shard(id)
+	ms.mu.Lock()
+	ms.mu.Unlock()
+	cs.mu.Unlock()
 }
 
 func (s *clientReportedSizes) finish(maximum *maxReportedSizes, id, size uint64, accepted bool) {
-	s.mu.Lock()
+	idx := sizeShardIndex(id)
+	cs := &s.shards[idx]
+	ms := &maximum.shards[idx]
+	cs.mu.Lock()
 	if accepted {
-		maximum.mu.Lock()
-		r := maximum.load(id)
+		ms.mu.Lock()
+		r := ms.loadLocked(id)
 		if size < r.size {
-			if s.byID == nil {
-				s.byID = make(map[uint64]requestedSize)
+			if cs.byID == nil {
+				cs.byID = make(map[uint64]requestedSize)
 			}
-			s.byID[id] = requestedSize{size, r.epoch}
+			cs.byID[id] = requestedSize{size, r.epoch}
 		} else {
 			r.size = size
-			delete(s.byID, id)
+			delete(cs.byID, id)
 		}
-		maximum.store(id, r)
-		maximum.mu.Unlock()
+		ms.storeLocked(&maximum.clock, id, r)
+		ms.mu.Unlock()
 	}
-	delete(s.pending, id)
-	if s.changed != nil {
-		s.changed.Broadcast()
+	delete(cs.pending, id)
+	cs.syncActiveLocked()
+	if cs.changed != nil {
+		cs.changed.Broadcast()
 	}
-	s.mu.Unlock()
+	cs.mu.Unlock()
 }
 
 func (s *clientReportedSizes) forget(id uint64) {
-	s.mu.Lock()
-	delete(s.byID, id)
-	s.mu.Unlock()
+	cs := &s.shards[sizeShardIndex(id)]
+	if cs.active.Load() == 0 {
+		return
+	}
+	cs.mu.Lock()
+	if _, ok := cs.byID[id]; ok {
+		delete(cs.byID, id)
+		cs.syncActiveLocked()
+	}
+	cs.mu.Unlock()
 }
 
 func (s *clientReportedSizes) retireRange(first, last uint64) {
-	s.mu.Lock()
-	for id := range s.byID {
-		if first <= id && id <= last {
-			delete(s.byID, id)
-		}
+	if first > last {
+		return
 	}
-	s.mu.Unlock()
+	for i := range s.shards {
+		cs := &s.shards[i]
+		if cs.active.Load() == 0 {
+			continue
+		}
+		cs.mu.Lock()
+		changed := false
+		for id := range cs.byID {
+			if first <= id && id <= last {
+				delete(cs.byID, id)
+				changed = true
+			}
+		}
+		if changed {
+			cs.syncActiveLocked()
+		}
+		cs.mu.Unlock()
+	}
 }
 
 // beginSize holds back concurrent attributes until a client-requested resize
@@ -249,7 +394,7 @@ func (e *encoder) beginSize(id, size uint64) {
 	if e.sizes == nil {
 		return
 	}
-	e.sizes.begin(id)
+	e.sizes.begin(e.maxSizes, id)
 	e.sizeID, e.size, e.sizePending = id, size, true
 }
 
@@ -289,23 +434,24 @@ func (s *Server) admitSize3(e *encoder, a *attrs, gen uint64) (retry bool, st st
 		return true, stOK
 	}
 	id, m := a.fileid, e.maxSizes
-	m.retire.Lock()
-	defer m.retire.Unlock()
+	sh := m.shard(id)
+	sh.retire.Lock()
+	defer sh.retire.Unlock()
 	if s.FS.Generation(id) != gen {
 		return false, stStale
 	}
 	// Another observer may have published a change since checkSize.
-	m.mu.Lock()
-	changed := m.load(id).changed
-	m.mu.Unlock()
+	sh.mu.RLock()
+	changed := sh.loadLocked(id).changed
+	sh.mu.RUnlock()
 	if changed > e.sampled {
 		return true, stOK
 	}
 	s.Recall(id)
 	if s.FS.RetireHandle(id) {
-		m.mu.Lock()
-		m.store(id, reportedSize{epoch: m.load(id).epoch + 1})
-		m.mu.Unlock()
+		sh.mu.Lock()
+		sh.storeLocked(&m.clock, id, reportedSize{epoch: sh.loadLocked(id).epoch + 1})
+		sh.mu.Unlock()
 	}
 	return false, stStale
 }

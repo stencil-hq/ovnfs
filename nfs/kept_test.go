@@ -196,10 +196,8 @@ func TestV3MaxReportedSizesReclaimedOnRetireAndRemove(t *testing.T) {
 	m.retireRange(slot1First, slot1Last)
 	client.retireRange(slot1First, slot1Last)
 
-	m.mu.Lock()
-	_, slot1Still := m.buckets[1]
-	_, slot2Still := m.buckets[2]
-	m.mu.Unlock()
+	slot1Still := m.hasBucket(1)
+	slot2Still := m.hasBucket(2)
 	if slot1Still {
 		t.Fatal("slot 1 bucket survived retireRange")
 	}
@@ -225,10 +223,7 @@ func TestV3MaxReportedSizesReclaimedOnRetireAndRemove(t *testing.T) {
 	if st, _, _ := c.read3(tmpID, 0, 16); st != stOK {
 		t.Fatalf("read tmp: %d", st)
 	}
-	srv.v3.maxSizes.mu.Lock()
-	recorded := srv.v3.maxSizes.load(tmpID).size
-	srv.v3.maxSizes.mu.Unlock()
-	if recorded != 11 {
+	if recorded := srv.v3.maxSizes.load(tmpID).size; recorded != 11 {
 		t.Fatalf("recorded size = %d, want 11", recorded)
 	}
 	stat, d := c.call(progNFS, 3, v3Remove, func(e *encoder) {
@@ -238,10 +233,7 @@ func TestV3MaxReportedSizesReclaimedOnRetireAndRemove(t *testing.T) {
 	if stat != rpcSuccess || status(d.u32()) != stOK {
 		t.Fatal("REMOVE failed")
 	}
-	srv.v3.maxSizes.mu.Lock()
-	after := srv.v3.maxSizes.load(tmpID).size
-	srv.v3.maxSizes.mu.Unlock()
-	if after != 0 {
+	if after := srv.v3.maxSizes.load(tmpID).size; after != 0 {
 		t.Fatalf("size entry survived REMOVE: %d", after)
 	}
 }

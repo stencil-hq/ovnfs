@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -173,23 +174,48 @@ func (s *Server) lookup3(d *decoder, res *encoder) status {
 		}
 		child = path.Join(p, name)
 	}
-	info, fid, err := s.lookup(child)
-	if err != nil {
-		if dir, derr := s.FS.Lstat(p); derr != nil {
-			return statusOf(derr)
-		} else if !dir.IsDir() {
-			return stNotDir
+	var excluded uint64
+	defer func() {
+		if excluded != 0 {
+			s.v3.writes.allowFile(excluded)
 		}
-		return statusOf(err)
+	}()
+	dirSlot := slotOf(id)
+	for {
+		var appliedBefore uint64
+		if s.NoSync {
+			appliedBefore, _ = s.v3.writes.slotActivity(dirSlot)
+		}
+		info, fid, err := s.lookup(child)
+		if err != nil {
+			if dir, derr := s.FS.Lstat(p); derr != nil {
+				return statusOf(derr)
+			} else if !dir.IsDir() {
+				return stNotDir
+			}
+			return statusOf(err)
+		}
+		if fid == 0 {
+			return stIO
+		}
+		if s.NoSync && excluded != fid && info.Mode().IsRegular() {
+			fidSlot := slotOf(fid)
+			if fidSlot != dirSlot || s.v3.writes.needsLookupDrain(fid, fidSlot, appliedBefore) {
+				if excluded != 0 {
+					s.v3.writes.allowFile(excluded)
+				}
+				_ = s.v3.writes.excludeFile(context.Background(), fid)
+				excluded = fid
+				res.sampleSizes()
+				continue
+			}
+		}
+		a := attrsOf(fid, info)
+		res.fh(fid, s.FS.Generation(fid))
+		postAttrs3(res, &a)
+		res.bool(false) // dir_attributes
+		return stOK
 	}
-	if fid == 0 {
-		return stIO
-	}
-	a := attrsOf(fid, info)
-	res.fh(fid, s.FS.Generation(fid))
-	postAttrs3(res, &a)
-	res.bool(false) // dir_attributes
-	return stOK
 }
 
 // access3 answers ACCESS (section 3.3.4) with the rights the file's mode
