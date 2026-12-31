@@ -8,10 +8,8 @@ import (
 	"github.com/stencil-hq/ovnfs/api"
 )
 
-// An idle daemon returns its garbage and free heap to the OS: every
-// idleCheck, one that allocated less than idleAlloc since the previous check
-// and holds more than idleExcess of heap beyond its live heap collects and
-// releases it, so its footprint falls back to its live heap after a burst.
+// Check for a quiet interval after a burst, backing off for at most two
+// minutes when a forced collection finds little memory it can return.
 const (
 	idleCheck  = 10 * time.Second
 	idleAlloc  = 16 << 20
@@ -57,19 +55,45 @@ func reportHeap(s *api.Status) {
 	s.Footprint = footprint()
 }
 
-// releaseIdle returns the heap beyond the live heap to the OS whenever the
-// daemon has gone quiet, so its footprint falls back to its live heap after a
-// burst instead of keeping GOGC's headroom; serve runs it for the life of the
-// process.
+// Heap spans with a few live objects can stay well above the live heap
+// indefinitely. Don't force another full GC every tick for the same spans.
+type idleReleaser struct {
+	last    uint64     // allocations at the last check
+	after   heapSample // immediately after the last release
+	backoff int        // quiet checks to skip after a low-yield release
+	left    int
+}
+
+func (r *idleReleaser) check(h heapSample, release func() heapSample) {
+	quiet := h.allocs-r.last < idleAlloc
+	r.last = h.allocs
+	if !quiet || h.inUse+h.free <= h.live+idleExcess {
+		r.backoff, r.left = 0, 0
+		return
+	}
+	// A burst spread over several ticks or pages freed by a regular GC
+	// can make a collection worthwhile before the next retry.
+	if r.left > 0 && h.allocs-r.after.allocs < idleAlloc && h.free < r.after.free+idleExcess {
+		r.left--
+		return
+	}
+	r.after = release()
+	r.last = r.after.allocs
+	if h.inUse+h.free >= r.after.inUse+r.after.free+idleExcess {
+		r.backoff = 0
+	} else {
+		r.backoff = min(2*r.backoff+1, int(2*time.Minute/idleCheck)-1)
+	}
+	r.left = r.backoff
+}
+
+// releaseIdle returns garbage and free heap to the OS after a burst.
 func releaseIdle() {
-	last := readHeap().allocs
+	r := idleReleaser{last: readHeap().allocs}
 	for range time.Tick(idleCheck) {
-		h := readHeap()
-		quiet := h.allocs-last < idleAlloc
-		last = h.allocs
-		if quiet && h.inUse+h.free > h.live+idleExcess {
+		r.check(readHeap(), func() heapSample {
 			debug.FreeOSMemory()
-			last = readHeap().allocs
-		}
+			return readHeap()
+		})
 	}
 }
