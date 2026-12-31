@@ -78,6 +78,39 @@ func TestSelect(t *testing.T) {
 	}
 }
 
+// TestLsFrozenCheckout checks that ls does not wait for an operation holding a
+// checkout's freeze lock (a snapshot spilling to a busy disk), and that it
+// reports such a checkout dirty: links.captureDir removes one it takes for
+// clean.
+func TestLsFrozenCheckout(t *testing.T) {
+	f := newFixture(t)
+	f.newCheckout(folder(t, map[string]string{"a": "base"}), "app")
+	f.reg.mu.RLock()
+	h := f.reg.checkouts["app"]
+	f.reg.mu.RUnlock()
+	h.freeze.Lock()
+	listed := make(chan api.LsReply, 1)
+	go func() {
+		reply, err := f.reg.Ls(context.Background(), api.LsArgs{})
+		if err != nil {
+			t.Error(err)
+		}
+		listed <- reply
+	}()
+	select {
+	case reply := <-listed:
+		if len(reply.Checkouts) != 1 || !reply.Checkouts[0].Dirty {
+			t.Errorf("frozen clean checkout listed as %+v, want it dirty", reply.Checkouts)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("ls waited for the checkout's freeze lock")
+	}
+	h.freeze.Unlock()
+	if reply := f.ls(); reply.Checkouts[0].Dirty {
+		t.Error("clean checkout listed dirty once unfrozen")
+	}
+}
+
 // TestPrune checks that prune refuses to pick everything, that a dry run removes
 // nothing, and that a checkout touched after it was picked stays.
 func TestPrune(t *testing.T) {

@@ -250,13 +250,20 @@ func (r *Recorder) begin(name, subject string, thread bool) *Job {
 	return j
 }
 
-// End records the job's duration. It must be called once.
+// Slow is how long a background job or an admin operation may take before
+// the daemon's log names it with its duration: the segments total a minute,
+// which says that it was slow but not which call was.
+const Slow = time.Second
+
+// End records the job's duration, and logs it from Slow on. It must be
+// called once.
 func (j *Job) End() {
 	if j == nil {
 		return
 	}
 	now := time.Now()
-	done := row{T: now.Unix(), Kind: kindJob, Name: j.name, Subject: j.subject, Us: now.Sub(j.began).Microseconds()}
+	took := now.Sub(j.began)
+	done := row{T: now.Unix(), Kind: kindJob, Name: j.name, Subject: j.subject, Us: took.Microseconds()}
 	if j.thread {
 		done.CPUUs = (threadCPU() - j.cpu).Microseconds()
 	}
@@ -264,6 +271,13 @@ func (j *Job) End() {
 	delete(j.r.running, j)
 	j.r.finished = append(j.r.finished, done)
 	j.r.mu.Unlock()
+	if took >= Slow && j.r.logf != nil {
+		if j.thread {
+			j.r.logf("slow job %s %q: %s (cpu %s)", j.name, j.subject, took.Round(time.Millisecond), (time.Duration(done.CPUUs) * time.Microsecond).Round(time.Millisecond))
+		} else {
+			j.r.logf("slow job %s %q: %s", j.name, j.subject, took.Round(time.Millisecond))
+		}
+	}
 }
 
 // flush appends the interval that ends now. An interval that cannot be

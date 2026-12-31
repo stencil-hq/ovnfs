@@ -843,9 +843,16 @@ func (r *Registry) describeLocked(h *checkoutRecord) api.Checkout {
 // dirty reports whether h's upper holds a change, for api.Checkout.Dirty. Like a
 // file call it holds h's freeze lock shared, and the registry lock only to read
 // h: a call keeping h's overlay busy holds up this caller, not every checkout
-// (see checkoutRecord.freeze).
+// (see checkoutRecord.freeze). It never waits for h's freeze lock, though: an
+// operation holding it exclusively (a snapshot spilling memory files, an apply)
+// can take seconds on a busy disk, and ls would wait with it. Such a checkout
+// counts as dirty: the operation may be changing it, and a caller deciding on
+// Dirty (links.captureDir replaces only a clean checkout) must not take it
+// for clean.
 func (r *Registry) dirty(h *checkoutRecord) bool {
-	h.freeze.RLock()
+	if !h.freeze.TryRLock() {
+		return !h.retired.Load()
+	}
 	defer h.freeze.RUnlock()
 	if h.retired.Load() {
 		return false

@@ -1091,7 +1091,7 @@ func (r *Registry) Snap(ctx context.Context, args api.SnapArgs) (api.SnapReply, 
 	if err != nil {
 		return api.SnapReply{}, coded(err)
 	}
-	if err = r.freezeAndLock(h); err != nil {
+	if err = r.freezeFlushedAndLock(ctx, h); err != nil {
 		return api.SnapReply{}, err
 	}
 	s, err := r.freezeLocked(ctx, h, args.Label, tree, true)
@@ -1169,7 +1169,7 @@ func (r *Registry) Fork(ctx context.Context, args api.ForkArgs) (api.ForkReply, 
 	defer discardGit(ready)
 	ws, warnings := r.addWorkspace(ctx, h.base, child)
 	defer r.discardWorkspace(ws)
-	if err = r.freezeAndLock(h); err != nil {
+	if err = r.freezeFlushedAndLock(ctx, h); err != nil {
 		return api.ForkReply{}, err
 	}
 	if h.meta.Base != baseID {
@@ -1354,11 +1354,39 @@ func (r *Registry) freezeAndLock(h *checkoutRecord) error {
 	return nil
 }
 
+// freezeFlushedAndLock is freezeAndLock for freezeLocked: it flushes h's overlay
+// between the two locks. Spilling memory files and settling directory times is
+// disk work that takes seconds on a busy disk; under the registry lock it would
+// stall every caller of the registry, ls among them, where the freeze lock alone
+// already keeps file calls off the overlay. freezeLocked's own Flush then finds
+// nothing left. A caller that gave up while waiting for the freeze lock spills
+// nothing.
+func (r *Registry) freezeFlushedAndLock(ctx context.Context, h *checkoutRecord) error {
+	h.freeze.Lock()
+	if err := checkContext(ctx); err != nil {
+		h.freeze.Unlock()
+		return err
+	}
+	if !h.retired.Load() {
+		if err := h.fs.Flush(); err != nil {
+			h.freeze.Unlock()
+			return coded(err)
+		}
+	}
+	r.mu.Lock()
+	if err := r.stillLiveLocked(h); err != nil {
+		r.mu.Unlock()
+		h.freeze.Unlock()
+		return err
+	}
+	return nil
+}
+
 // freezeLocked freezes an upper into a snapshot whose private git directory saveGit
 // stored as gitTree; fork defers its durable commit into child publication. Only a
 // freeze that moves the upper publishes a recovery intent first; with no layer the
 // snapshot is all metadata and simply does not exist until committed. The caller
-// holds h's freeze lock and the registry lock (see freezeAndLock).
+// holds h's freeze lock and the registry lock (see freezeFlushedAndLock).
 func (r *Registry) freezeLocked(ctx context.Context, h *checkoutRecord, label string, gitTree store.OID, commit bool) (*snapRecord, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err

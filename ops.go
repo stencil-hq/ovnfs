@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"slices"
 	"time"
@@ -61,12 +62,20 @@ func done[A any](fn func(context.Context, A) error) func(context.Context, A) (st
 }
 
 // Call dispatches one operation, timed as "admin" work; see package api for
-// argument and reply shapes.
+// argument and reply shapes. One that takes stats.Slow or longer is logged with
+// its duration, except a profile, which waits out its window by design.
 func (h *opsHandler) Call(ctx context.Context, op string, raw json.RawMessage) (any, error) {
 	// Only the daemon's own operations: a client names no timer of its own.
 	if slices.Contains(api.Ops, op) {
 		timer := h.stats.Timer("admin", op)
-		defer timer.Since(timer.Start())
+		start := time.Now()
+		defer func() {
+			took := time.Since(start)
+			timer.Observe(took)
+			if took >= stats.Slow && op != "profile" {
+				log.Printf("slow admin %s: %s", op, took.Round(time.Millisecond))
+			}
+		}()
 	}
 	switch op {
 	case "status":
