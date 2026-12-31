@@ -905,6 +905,40 @@ func junctionReparse(target string) []byte {
 	return append(b, 0, 0)
 }
 
+type directoryLinkInfo struct{ os.FileInfo }
+
+func (directoryLinkInfo) LinksToDir() bool { return true }
+
+type directoryLinkBackend struct{ Backend }
+
+func (b directoryLinkBackend) Lstat(name string) (os.FileInfo, error) {
+	info, err := b.Backend.Lstat(name)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return directoryLinkInfo{info}, nil
+	}
+	return info, err
+}
+
+func TestSMBEnumerateDirectoryReparsePoint(t *testing.T) {
+	fixture := startSMBWith(t, func(s *Server) {
+		s.FS = directoryLinkBackend{s.FS}
+	}, func(lower, upper string) {
+		putDiskFile(t, upper, "target/child", "keep")
+		if err := os.Symlink("target", filepath.Join(upper, "link")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	c := guestClient(t, fixture)
+	id := mustOpen(t, c, "link", 1, createOpenReparse)
+	_, r := c.queryDirectory(id, true, 512)
+	c.expectStatus(r, statusNoMoreFiles)
+	c.expectStatus(c.close(id), wireSuccess)
+	id = mustOpen(t, c, "link", 1, createDirectory)
+	_, r = c.queryDirectory(id, true, 512)
+	c.expectStatus(r, wireSuccess)
+	c.expectStatus(c.close(id), wireSuccess)
+}
+
 // TestSMBDirectoryLinks turns the empty directory CreateSymbolicLink (with
 // SYMBOLIC_LINK_FLAG_DIRECTORY) or a junction tool creates into a symlink, as
 // bun install and mklink /D do, and refuses what NTFS refuses.

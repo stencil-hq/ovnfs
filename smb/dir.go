@@ -75,11 +75,15 @@ func handleQueryDirectory(r *request) ([]byte, uint32) {
 	if st != statusSuccess {
 		return nil, st
 	}
-	if !o.isDir {
+	if !o.isDir && !o.dirLink {
 		return nil, statusNotADirectory
 	}
 	if o.access&1 == 0 {
 		return nil, statusAccessDenied
+	}
+	// Recursive deletion enumerates the reparse point, never its target.
+	if o.dirLink {
+		return nil, statusNoMoreFiles
 	}
 	// Other clients' cached child metadata must drain before enumeration.
 	// The requesting client reconciles its own dirty EOF/metadata locally;

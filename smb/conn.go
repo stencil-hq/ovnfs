@@ -88,6 +88,7 @@ type open struct {
 	fileID                       uint64 // backing file's id, shared by a linked file's names; under mu
 	file                         billy.File
 	isDir                        bool
+	dirLink                      bool // directory link opened as the reparse point itself
 	access, shareAccess, options uint32
 	mu                           sync.Mutex
 	deleteOnClose                bool

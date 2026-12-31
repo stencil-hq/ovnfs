@@ -77,6 +77,11 @@ type link struct {
 // LinksToDir implements [ntinfo.DirLink].
 func (l *link) LinksToDir() bool {
 	l.once.Do(func() {
+		// RemoveDirectory still needs the directory bit after the target is gone.
+		if directoryLink(l.FileInfo) {
+			l.dir = true
+			return
+		}
 		target, err := l.fs.Stat(l.path)
 		l.dir = err == nil && target.IsDir()
 	})

@@ -833,6 +833,7 @@ func finishCreate(r *request, a createArgs, info os.FileInfo, epoch uint64) ([]b
 	} else if exists && info.IsDir() {
 		o.isDir = true
 	} else if exists && info.Mode()&os.ModeSymlink != 0 && a.options&createOpenReparse != 0 {
+		o.dirLink = ntinfo.IsDir(info)
 		if truncate {
 			return nil, statusAccessDenied
 		}
