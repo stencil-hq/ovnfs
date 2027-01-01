@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,8 +14,51 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 
+	"github.com/stencil-hq/ovnfs/admin"
 	"github.com/stencil-hq/ovnfs/api"
 )
+
+func TestDaemonAccessHint(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS daemon access diagnostics")
+	}
+	dir := filepath.Join(t.TempDir(), "source folder")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ref := filepath.Join(dir, "main")
+	if err := os.WriteFile(ref, []byte("ref"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	search := api.SearchArgs{Dir: dir}
+	newArgs := api.NewArgs{Dir: dir}
+	for _, tc := range []struct {
+		args any
+		msg  string
+		hint bool
+	}{
+		{newArgs, `revision "HEAD^{commit}": open ` + ref + ": operation not permitted", true},
+		{newArgs, `revision "HEAD^{/fix: open crash}": open ` + ref + ": operation not permitted", true},
+		{newArgs, "open " + dir + "/link/../main: operation not permitted", false},
+		{api.GlobArgs{SearchArgs: search}, "open " + dir + ": operation not permitted", true},
+		{api.GrepArgs{SearchArgs: search}, "open " + ref + ": operation not permitted", true},
+		{newArgs, "open " + dir + "/missing: operation not permitted", false},
+		{newArgs, "open " + dir + "/..: operation not permitted", false},
+		{newArgs, "open " + ref + ": permission denied", false},
+		{newArgs, "rename " + ref + ": operation not permitted", false},
+		{api.NewArgs{Base: "other"}, "open " + ref + ": operation not permitted", false},
+	} {
+		remote := &admin.RemoteError{Code: "io", Message: tc.msg}
+		got := daemonAccessHint(tc.args, remote)
+		if !errors.Is(got, remote) || !strings.HasPrefix(got.Error(), "io: "+tc.msg) ||
+			strings.Contains(got.Error(), "ovnfs restart") != tc.hint {
+			t.Errorf("%T: got %v, want hint=%v", tc.args, got, tc.hint)
+		}
+	}
+}
 
 func TestPrintCheckoutsOrphanSnapshots(t *testing.T) {
 	for _, live := range []bool{false, true} {
