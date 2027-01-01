@@ -255,6 +255,41 @@ func TestCheckoutReftable(t *testing.T) {
 	}
 }
 
+// TestCheckoutSparseCheckout gives checkouts of a sparse repository its
+// patterns, so a switch in one keeps the excluded files out, and the patterns
+// of the last capture are not reused once they change.
+func TestCheckoutSparseCheckout(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGit(t)
+	dir := folder(t, map[string]string{"file": "tracked\n", "secret/x": "one\n"})
+	f := newFixture(t)
+	gitRun(t, dir, "init", "-q", "-b", "main")
+	gitRun(t, dir, "add", ".")
+	gitRun(t, dir, "commit", "-qm", "one")
+	write(t, filepath.Join(dir, "secret", "x"), "two\n")
+	gitRun(t, dir, "commit", "-qam", "two")
+	gitRun(t, dir, "sparse-checkout", "set", "--no-cone", "/*", "!/secret/")
+	patterns := func(gitdir string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(gitdir, "info", "sparse-checkout"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	want := patterns(filepath.Join(dir, ".git"))
+	if got := patterns(f.gitdir(f.newCheckout(dir, "first").Checkout.Name)); got != want {
+		t.Fatalf("checkout patterns = %q, want %q", got, want)
+	}
+	gitRun(t, dir, "sparse-checkout", "set", "--no-cone", "/*", "!/secret/", "!/other/")
+	want = patterns(filepath.Join(dir, ".git"))
+	if got := patterns(f.gitdir(f.newCheckout(dir, "second").Checkout.Name)); got != want {
+		t.Fatalf("patterns after a change = %q, want %q", got, want)
+	}
+}
+
 func TestBaseReuseBypassesRevisionAndTake(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
