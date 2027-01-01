@@ -70,9 +70,12 @@ func (h *opsHandler) Call(ctx context.Context, op string, raw json.RawMessage) (
 	}
 	switch op {
 	case "status":
-		return dispatch(ctx, raw, func(context.Context, struct{}) (api.Status, error) {
+		return dispatch(ctx, raw, func(_ context.Context, args api.StatusArgs) (api.Status, error) {
 			s := api.Status{Version: protocolVersion, BuildVersion: processBuild.Version, PID: os.Getpid(), Uptime: time.Since(h.started).Seconds(), Proto: h.welcome.Proto, Port: h.welcome.Port, Mount: h.welcome.Mount, State: h.welcome.State, Socket: socketPath(h.welcome.State)}
 			h.reg.Counts(&s)
+			if args.Memory {
+				s.MemoryDetail = h.reg.MemoryReport()
+			}
 			reportHeap(&s)
 			if w := vnodeWarning(h.reg.Largest()); w != "" {
 				s.Warnings = append(s.Warnings, w)

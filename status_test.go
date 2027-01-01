@@ -8,6 +8,20 @@ import (
 	"github.com/stencil-hq/ovnfs/api"
 )
 
+func TestPrintMemory(t *testing.T) {
+	var out bytes.Buffer
+	printMemory(&out, &api.MemoryReport{
+		Checkouts: []api.CheckoutMemory{{Name: "editor", WriteBytes: 1500, Busy: true}},
+		Caches:    []api.CacheMemory{{ID: "cache", LocatorEntries: 1234, Busy: true, Checkouts: []string{"a", "b", "c", "editor"}}},
+		Layers:    []api.LayerMemory{{ID: "snapshot", ManifestBytes: 2345}},
+	})
+	for _, want := range []string{"not RSS", "editor", "1.5 KB", "busy", "1,234", "a, b, c (+1)", "snapshot", "2.3 KB", "--json"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q:\n%s", want, &out)
+		}
+	}
+}
+
 // TestPrintStatusVersions checks version reporting and actionable warnings without
 // mistaking older clients, legacy daemons or development builds for stale daemons.
 func TestPrintStatusVersions(t *testing.T) {

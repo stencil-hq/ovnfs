@@ -13,6 +13,7 @@ import "sync"
 type memo struct {
 	mu    sync.RWMutex
 	names map[uint64]*located
+	count int64 // paths, including aliases of an already known inode
 }
 
 // located is one observed name of an inode, with the names observed before
@@ -50,7 +51,14 @@ func (m *memo) put(ino uint64, p string) {
 	if m.names == nil {
 		m.names = make(map[uint64]*located)
 	}
+	m.count++
 	m.names[ino] = &located{path: p, next: head}
+}
+
+func (l *locator) entries() int64 {
+	l.memo.mu.RLock()
+	defer l.memo.mu.RUnlock()
+	return l.memo.count
 }
 
 // find tries each remembered name of ino until shown accepts one.

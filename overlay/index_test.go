@@ -30,6 +30,33 @@ func indexLoaded(f *FS) bool {
 	return f.index != nil
 }
 
+// The registry samples indexes under its read lock. A writer or a lookup
+// listing a directory must not hold up unrelated checkout changes.
+func TestIndexEntriesSkipsBusyUpper(t *testing.T) {
+	f, err := New(t.TempDir(), nil, nil, nil)
+	must(t, err)
+	check := func(lock sync.Locker) {
+		t.Helper()
+		lock.Lock()
+		defer lock.Unlock()
+		done := make(chan bool, 1)
+		go func() {
+			_, _, busy := f.IndexEntries()
+			done <- busy
+		}()
+		select {
+		case busy := <-done:
+			if !busy {
+				t.Fatal("sampling missed a busy upper")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("sampling waited for a busy upper")
+		}
+	}
+	check(&f.mu)
+	check(&f.cold.mu)
+}
+
 // observe renders what a protocol reads about p through every read path; it
 // opens only regular files, which a cold read serves without the index.
 func observe(f *FS, p string) string {

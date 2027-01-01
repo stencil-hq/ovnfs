@@ -128,6 +128,16 @@ type heldRecord struct {
 	files map[string]heldEntry
 }
 
+// HeldEntries samples the cache fence without waiting on its construction.
+func (c *Caches) HeldEntries() (entries int, busy bool) {
+	r := &c.heldFiles
+	if !r.mu.TryRLock() {
+		return 0, true
+	}
+	defer r.mu.RUnlock()
+	return len(r.files), false
+}
+
 // get returns the record's entry for p.
 func (r *heldRecord) get(p string) (heldEntry, bool) {
 	r.mu.RLock()

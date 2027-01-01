@@ -45,6 +45,17 @@ func TestOpsStatusAndEmptyLs(t *testing.T) {
 	if wire.Version != protocolVersion || wire.BuildVersion != processBuild.Version {
 		t.Fatalf("status wire versions: %s", rawStatus)
 	}
+	if strings.Contains(string(rawStatus), `"memory_detail"`) {
+		t.Fatalf("ordinary status included per-checkout data: %s", rawStatus)
+	}
+	detailed, err := h.Call(context.Background(), "status", json.RawMessage(`{"memory":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := detailed.(api.Status).MemoryDetail
+	if detail == nil || detail.Checkouts == nil || detail.Layers == nil || detail.Caches == nil {
+		t.Fatalf("empty registry must report arrays, not null: %+v", detail)
+	}
 	list, err := h.Call(context.Background(), "ls", json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +67,7 @@ func TestOpsStatusAndEmptyLs(t *testing.T) {
 	if strings.Contains(string(b), "null") {
 		t.Fatalf("null collections: %s", b)
 	}
-	for _, bad := range []string{`null`, `[]`, `{"unknown":1}`, `{} {}`} {
+	for _, bad := range []string{`null`, `[]`, `{"unknown":1}`, `{"memory":"yes"}`, `{} {}`} {
 		if _, err = h.Call(context.Background(), "status", json.RawMessage(bad)); err == nil {
 			t.Errorf("accepted %s", bad)
 		}

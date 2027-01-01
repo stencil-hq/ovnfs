@@ -436,7 +436,9 @@ func usage(u api.Usage, off string) string {
 }
 
 // statusCmd prints the running daemon's identity and counts, or fails when none listens.
-type statusCmd struct{}
+type statusCmd struct {
+	Memory bool `help:"Show checkout write charges, index sizes and shared cache and snapshot data."`
+}
 
 func (cmd *statusCmd) Run(c *cli) error {
 	c.autostart = false
@@ -449,11 +451,23 @@ func (cmd *statusCmd) Run(c *cli) error {
 		fmt.Fprintln(out, paint(out, styleRed, "not running"))
 		return exitCode(1)
 	}
-	st, err := call[api.Status](c, "status", struct{}{})
+	if cmd.Memory {
+		client, err := c.client()
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(client.Welcome().Features, "status.memory") {
+			return errors.New("status: the running daemon does not support --memory; restart it with this version of ovnfs")
+		}
+	}
+	st, err := call[api.Status](c, "status", api.StatusArgs{Memory: cmd.Memory})
 	if err != nil || c.json {
 		return err
 	}
 	printStatus(stdout, stderr, &st, processBuild.Version)
+	if st.MemoryDetail != nil {
+		printMemory(stdout, st.MemoryDetail)
+	}
 	printWarnings(st.Warnings)
 	return nil
 }

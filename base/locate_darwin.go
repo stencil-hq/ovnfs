@@ -23,6 +23,8 @@ type locator struct {
 	tree, folder string
 }
 
+func (*locator) entries() int64 { return 0 }
+
 // seen remembers nothing: fsgetpath(2) needs no earlier lookup.
 func (*locator) seen(os.FileInfo, string) {}
 

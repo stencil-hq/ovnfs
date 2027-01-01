@@ -51,6 +51,7 @@ type FS struct {
 	removed     map[ident.ID]struct{} // State identities removed in this overlay; never revive via [FS.Vanished]
 	ids         *idStore              // identities of upper files; nil for a read-only stack
 	mem         *Memory               // nil: every write goes to upper on disk
+	writeBytes  int64                 // this upper's share of mem.used, guarded by mem.mu
 	files       map[string]*memFile   // upper names whose data is in memory
 	hosts       map[*file]struct{}    // open descriptors of upper files, see [FS.CloseFiles]
 	writers     map[inodeKey]int      // open writable descriptors per upper inode, see [FS.upperInfo]
