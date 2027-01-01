@@ -167,10 +167,11 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 			break
 		}
 	}
-	if plan.replayed || plan.captured != nil {
-		if plan.old, err = gitLeaves(ctx, repo, old); err != nil {
-			return api.LandReply{}, coded(err)
-		}
+	// The commits' own base: a path the checkout captured with the folder's
+	// uncommitted edits merges from it, so dropping that copy in the checkout
+	// does not erase the edits in the folder.
+	if plan.old, err = gitLeaves(ctx, repo, old); err != nil {
+		return api.LandReply{}, coded(err)
 	}
 	if !args.DryRun {
 		// Copy the pinned commit before changing any destination files.
