@@ -304,6 +304,14 @@ func NewIgnore(r *Repo) (*Ignore, error) {
 	return i, nil
 }
 
+// Fork returns a matcher with i's rules and no directory marked as loaded, so
+// that repository-wide excludes are read once for many matchers.
+func (i *Ignore) Fork() *Ignore {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return &Ignore{patterns: slices.Clip(i.patterns), fold: i.fold, loaded: make(map[string]bool)}
+}
+
 // Add appends the rules of dir's .gitignore. A walk adds parents before
 // children, so deeper rules come later and win, as in git.
 func (i *Ignore) Add(dir string, data []byte) error {

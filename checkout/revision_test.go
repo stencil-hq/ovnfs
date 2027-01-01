@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -616,5 +617,96 @@ func TestRevisionHiddenInheritedPaths(t *testing.T) {
 	}
 	if got := f.read("revision", "retain.log"); got != "<absent>" {
 		t.Errorf("file not ignored by REV = %q", got)
+	}
+}
+
+// TestNewRevisionSelfIgnoredDir keeps what an untracked .gitignore hides where
+// that file is itself ignored, by its own rules or any above it, as in the
+// directories Husky creates.
+func TestNewRevisionSelfIgnoredDir(t *testing.T) {
+	f := newFixture(t)
+	dir := revisionRepo(t)
+	for p, data := range map[string]string{
+		"hooks/_/.gitignore": "*\n",
+		"hooks/_/h":          "hook\n",
+		"hooks/_/deep/h":     "nested hook\n",
+		"a/b/c/.gitignore":   "*\n",
+		"a/b/c/cache":        "deeply nested\n",
+		// An ignore file the checkout would not get must not bring its files in.
+		"draft/.gitignore": "secret\n",
+		"draft/secret":     "untracked\n",
+		// Ignored from above, a nested file's rules count, negations included.
+		"env/.gitignore":   ".gitignore\n.env\n",
+		"env/.env":         "outer\n",
+		"env/s/.gitignore": "!.env\n",
+		"env/s/.env":       "negated\n",
+		"sec/.gitignore":   ".gitignore\n",
+		"sec/s/.gitignore": "sec\n",
+		"sec/s/sec":        "nested rule\n",
+		// One that negates itself is left out, its rules unused.
+		"neg/.gitignore":   ".gitignore\n.env\n",
+		"neg/s/.gitignore": "!.gitignore\n!.env\n",
+		"neg/s/.env":       "negated\n",
+		"stars":            "*\n",
+		// REV ignores *.log: a file that is left out cannot un-ignore one.
+		"keep/.gitignore": "!keep.log\n",
+		"keep/keep.log":   "still kept\n",
+		// info/exclude ignores this one, so its rules count.
+		"excl/.gitignore": "secret\n",
+		"excl/secret":     "excluded\n",
+		"linked/secret":   "untracked\n",
+	} {
+		write(t, filepath.Join(dir, p), data)
+	}
+	write(t, filepath.Join(dir, ".git", "info", "exclude"), "excl/.gitignore\n")
+	// git does not follow a symlinked .gitignore. Windows may refuse the link,
+	// which leaves linked/secret with no rule at all.
+	if err := os.Symlink("../stars", filepath.Join(dir, "linked", ".gitignore")); err != nil && runtime.GOOS != "windows" {
+		t.Fatal(err)
+	}
+	if _, err := f.reg.New(context.Background(), api.NewArgs{Dir: dir, Name: "revision", Rev: "HEAD"}); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{
+		"hooks/_/.gitignore": "*\n", "hooks/_/h": "hook\n", "hooks/_/deep/h": "nested hook\n",
+		"a/b/c/cache":  "deeply nested\n",
+		"draft/secret": "<absent>", "draft/.gitignore": "<absent>",
+		"env/.env": "outer\n", "env/s/.env": "<absent>", "sec/s/sec": "nested rule\n",
+		"neg/s/.env": "negated\n", "neg/s/.gitignore": "<absent>", "linked/secret": "<absent>",
+		"keep/keep.log": "still kept\n", "keep/.gitignore": "<absent>",
+		"excl/secret": "excluded\n", "excl/.gitignore": "secret\n",
+	} {
+		if got := f.read("revision", p); got != want {
+			t.Errorf("%s = %q, want %q", p, got, want)
+		}
+	}
+}
+
+// TestNewRevisionTrackedIgnoreWins reads REV's ignore file where it has one,
+// whether the folder since changed or deleted it.
+func TestNewRevisionTrackedIgnoreWins(t *testing.T) {
+	f := newFixture(t)
+	dir := revisionRepo(t)
+	write(t, filepath.Join(dir, "changed/.gitignore"), "kept\n")
+	write(t, filepath.Join(dir, "deleted/.gitignore"), "kept\n")
+	gitRun(t, dir, "add", "--all")
+	gitRun(t, dir, "commit", "-qm", "ignore files")
+	write(t, filepath.Join(dir, "changed/.gitignore"), "*\n")
+	if err := os.Remove(filepath.Join(dir, "deleted/.gitignore")); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"changed/kept", "changed/other", "deleted/kept"} {
+		write(t, filepath.Join(dir, p), "data\n")
+	}
+	if _, err := f.reg.New(context.Background(), api.NewArgs{Dir: dir, Name: "revision", Rev: "HEAD"}); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{
+		"changed/kept": "data\n", "changed/other": "<absent>", "deleted/kept": "data\n",
+		"changed/.gitignore": "kept\n", "deleted/.gitignore": "kept\n",
+	} {
+		if got := f.read("revision", p); got != want {
+			t.Errorf("%s = %q, want %q", p, got, want)
+		}
 	}
 }

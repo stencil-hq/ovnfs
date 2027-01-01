@@ -167,7 +167,11 @@ commit, tag or `HEAD` detaches it. Untracked nonignored files disappear from
 the checkout, while ignored files and build directories remain available.
 Hidden rules omit paths even when REV tracks them, using REV's path types and
 tracked status. Ignore rules come from REV, not the folder's dirty `.gitignore`
-files, including when deciding which ignored folder paths to keep or hide.
+files, including when deciding which ignored folder paths to keep or hide. The
+exception is a `.gitignore` REV does not track that is itself ignored, by its
+own rules or any above it (as with the `*` Husky creates):
+the folder's applies, and is kept with what it ignores. Symlinked ignore files
+are not followed.
 The private Git index keeps hidden tracked entries with `skip-worktree`,
 so `git status` does not report them deleted and ordinary commits preserve them.
 This filters the initial checkout and its ovnfs base, not files a later
