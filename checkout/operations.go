@@ -230,7 +230,8 @@ func (r *Registry) capture(ctx context.Context, root string, m manifest.Manifest
 	options := source.Options{Root: root, Rules: m.Rules, Cache: r.statCachePath(root)}
 	var view *base.Base
 	var warnings []string
-	if revision == nil && len(takes) == 0 {
+	ordinary := revision == nil && len(takes) == 0
+	if ordinary {
 		fork := time.Now().UTC()
 		var captured source.Result
 		if captured, warnings, err = base.Capture(ctx, config, options); err == nil {
@@ -268,6 +269,12 @@ func (r *Registry) capture(ctx context.Context, root string, m manifest.Manifest
 				err = sub.repo.PrepareObjects(r.objectsPath(id, sub.Module))
 			}
 		}
+		// Without a folder watcher, ordinary creates come here instead of
+		// newOnFolder. Keep the same starting git state for new --base.
+		if err == nil && ordinary {
+			gs.template = r.templatePath(id)
+			err = r.makeGitdirs(gs.template, id, gs)
+		}
 	}
 	if err == nil {
 		err = writeLock(filepath.Join(config.StateDir, lockFile), b.lock)
@@ -299,6 +306,10 @@ func (r *Registry) retainReusable(root, key string, lock manifest.Lock) *baseRec
 	for _, b := range r.bases {
 		meta := b.view.Meta()
 		if meta.Dir == root && meta.Remote == nil && meta.ReuseKey == key && b.lock.Hash() == hash {
+			// Older watcherless builds kept no template for new --base.
+			if r.watcher == nil && b.view.Domains().Repo("") != nil && !exists(filepath.Join(r.templatePath(meta.ID), "config")) {
+				continue
+			}
 			r.retainLocked(b, nil)
 			return b
 		}
@@ -321,6 +332,9 @@ func (r *Registry) publishReused(ctx context.Context, name, stateDir string, b *
 	gs, err := gitSourceOf(b.view)
 	if err != nil {
 		return api.NewReply{}, r.abortCreate(name, stateDir, err)
+	}
+	if gs.repo != nil {
+		gs.template = r.templatePath(b.view.Meta().ID)
 	}
 	reply, err := r.publishBase(ctx, name, b.view.Meta().ID, b, gs)
 	if err != nil {

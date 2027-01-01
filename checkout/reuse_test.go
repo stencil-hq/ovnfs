@@ -264,10 +264,11 @@ func TestCoolingKeepsMovablePools(t *testing.T) {
 func TestNewOnCaptureStartsAsCaptured(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
-	if f.reg.watcher == nil {
-		t.Skip("no folder events on this platform")
-	}
 	dir := reuseRepo(t)
+	// Keep the captured index distinct from both HEAD and the working file.
+	write(t, filepath.Join(dir, "a.txt"), "staged")
+	gitRun(t, dir, "add", "a.txt")
+	write(t, filepath.Join(dir, "a.txt"), "one")
 	first := f.newCheckout(dir, "first").Checkout
 	head := f.checkoutHead("first")
 	f.put("first", "a.txt", "agent")
@@ -286,6 +287,9 @@ func TestNewOnCaptureStartsAsCaptured(t *testing.T) {
 	}
 	if got := f.checkoutHead("twin"); got != head {
 		t.Fatalf("twin HEAD %s, want %s", got, head)
+	}
+	if got := gitRun(t, f.t.TempDir(), "--git-dir", f.gitdir("twin"), "show", ":a.txt"); got != "staged" {
+		t.Fatalf("twin index holds %q, want the staged file", got)
 	}
 	if got := gitRun(t, f.t.TempDir(), "--git-dir", f.gitdir("twin"), "config", "ovnfs.checkout"); got != "twin" {
 		t.Fatalf("twin marker = %q", got)
@@ -306,6 +310,29 @@ func TestNewOnCaptureStartsAsCaptured(t *testing.T) {
 	}
 	if _, err := f.reg.New(ctx, api.NewArgs{Base: first.Base, Dir: dir}); err == nil {
 		t.Fatal("a create naming both a folder and a capture opened")
+	}
+}
+
+// A new checkout after an upgrade must support --base even if an older
+// daemon left a matching capture without a git template.
+func TestNewOnCaptureAfterUpgrade(t *testing.T) {
+	f := newFixture(t)
+	dir := reuseRepo(t)
+	first := f.newCheckout(dir, "first").Checkout
+	if err := f.reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(f.reg.templatePath(first.Base)); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	second := f.newCheckout(dir, "second").Checkout
+	head := f.checkoutHead("second")
+	if _, err := f.reg.New(context.Background(), api.NewArgs{Base: second.Base, Name: "twin"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.checkoutHead("twin"); got != head {
+		t.Fatalf("twin HEAD %s, want %s", got, head)
 	}
 }
 
