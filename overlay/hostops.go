@@ -51,7 +51,10 @@ type hostOp struct {
 
 // related reports whether overlay paths a and b are equal or one lies below the other.
 func related(a, b string) bool {
-	return a == b || a == "" || b == "" || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	return a == "" || a == b || len(a) < len(b) && b[len(a)] == '/' && strings.HasPrefix(b, a)
 }
 
 // busy returns a host operation in flight on p, an ancestor or a descendant
