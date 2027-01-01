@@ -59,6 +59,10 @@ func Mount(e *export.Export, mountpoint string, opts Options) (*Server, error) {
 		Options:    options,
 		MaxWrite:   gofuse.MAX_KERNEL_WRITE,
 		Debug:      opts.Debug,
+		// Read returns bytes, not a file descriptor. Skip go-fuse's
+		// pipe setup unless debugging: DisableSplice makes its debug
+		// log include the first eight bytes of each read.
+		DisableSplice: !opts.Debug,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("fuse: mount %s: %w", mountpoint, err)
