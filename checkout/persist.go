@@ -73,6 +73,7 @@ type diskLayer struct {
 	ID, Base string
 	Portable bool   `json:"portable,omitempty"`
 	Metadata []byte `json:"metadata,omitempty"`
+	Verified string `json:"verified,omitempty"` // optional [overlay.Layer.Verification] for an external manifest
 }
 
 // embedLimit bounds the compressed metadata of a stored layer that state.json
@@ -131,6 +132,8 @@ func (r *Registry) stateLocked() diskState {
 		disk := diskLayer{ID: l.id, Base: l.base, Portable: l.portable}
 		if l.embedded {
 			disk.Metadata = l.layer.Metadata()
+		} else {
+			disk.Verified = l.layer.Verification()
 		}
 		d.Layers = append(d.Layers, disk)
 	}

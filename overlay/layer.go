@@ -103,7 +103,8 @@ type Layer struct {
 	// folded maps each entry's [foldedPath] to its path, see [FS.claimName].
 	fold     func(string) string
 	folded   map[string]string
-	storing  sync.Mutex        // serializes [Layer.Store]
+	storing  sync.Mutex        // serializes [Layer.Store] and [Layer.RestoreStored]
+	pruned   bool              // Store removed all redundant files; guarded by storing
 	mu       sync.RWMutex      // guards blobs, ids and tree; held shared while raw files are read, see [Layer.Content]
 	blobs    Blobs             // nil while every entry is raw
 	ids      map[string]string // path → blob id of a stored file's content or symlink's target
@@ -111,6 +112,8 @@ type Layer struct {
 	metadata []byte            // immutable compressed metadata once stored
 
 	// A layer restored from metadata keeps its index only while used, see [Layer.view].
+	verified string                // checksum of the validated, pruned manifest and its startup fields
+	rootInfo os.FileInfo           // frozen root a fresh upper inherits without loading the index
 	resident atomic.Pointer[Layer] // the index; nil while cold
 	loading  sync.Mutex            // serializes rebuilding resident
 	used     atomic.Bool           // set by view, cleared by [Layer.Cool]
@@ -501,9 +504,9 @@ func (l *Layer) view() *Layer {
 	if v := l.resident.Load(); v != nil {
 		return v
 	}
-	v, err := l.decode()
+	v, err := l.decode(false)
 	if err != nil {
-		panic(err) // RestoreLayer decoded the same immutable metadata
+		panic(err) // this decoder already validated the same immutable metadata
 	}
 	l.resident.Store(v)
 	return v

@@ -157,6 +157,13 @@ which is synced before the file is removed: a file of its own would take a
 whole filesystem block. Larger manifests stay files, since every registry change
 rewrites `state.json` with everything embedded in it. Small manifest files left
 by a crash or an older build move into `state.json` on reopen.
+
+For larger manifests, `state.json` can hold a SHA-256 digest after validation
+and cleanup. On restart, the daemon reads the compressed bytes but decodes only
+the header and root. If the bytes and these fields match the digest, the first
+lookup builds the index. Missing or stale digests require full validation and
+retry any interrupted cleanup before serving.
+
 Copy-up and Git hashing still process whole changed files; chunking reduces
 retained history, not the work of computing a Git SHA-1.
 
