@@ -25,7 +25,8 @@ import (
 type Scope uint8
 
 const (
-	// ScopeSystem is the system-wide file (GIT_CONFIG_SYSTEM or /etc/gitconfig).
+	// ScopeSystem is the system-wide file (GIT_CONFIG_SYSTEM, or the one the
+	// git on PATH reads; see SystemFile).
 	ScopeSystem Scope = iota + 1
 	// ScopeGlobal is the user's files ($XDG_CONFIG_HOME/git/config, ~/.gitconfig, or GIT_CONFIG_GLOBAL).
 	ScopeGlobal
