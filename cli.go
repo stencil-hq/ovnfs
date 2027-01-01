@@ -1080,23 +1080,38 @@ func (cmd *explainCmd) Run(c *cli) error {
 	if a.Dir, a.Checkout, err = resolveTarget(target); err != nil {
 		return fmt.Errorf("explain: %w", err)
 	}
+	a.IsDir = strings.HasSuffix(path, "/") || strings.HasSuffix(path, string(filepath.Separator))
 	if a.Path, err = relativeTo(a.Dir, path); err != nil {
 		return fmt.Errorf("explain: %w", err)
 	}
 	r, err := call[api.ExplainReply](c, "explain", a)
-	if err != nil || c.json {
-		return err
+	if err != nil {
+		return c.predates(err, a.IsDir, "explain.is_dir", "explain DIR/")
 	}
-	line := paint(stdout, classStyle(r.Class), r.Class) + strings.Repeat(" ", max(1, 9-len(r.Class))) +
-		paint(stdout, styleDim, r.Rule.Origin) + "  " + paint(stdout, styleAccent, r.Rule.Class) + " " + r.Rule.Text
+	if c.json {
+		return nil
+	}
+	printExplain(stdout, r, a.IsDir)
+	return nil
+}
+
+// printExplain formats one explain reply onto w.
+func printExplain(w io.Writer, r api.ExplainReply, isDir bool) {
+	line := paint(w, classStyle(r.Class), r.Class) + strings.Repeat(" ", max(1, 9-len(r.Class))) +
+		paint(w, styleDim, r.Rule.Origin) + "  " + paint(w, styleAccent, r.Rule.Class) + " " + r.Rule.Text
 	if r.At != "" && r.At != r.Path {
-		line += paint(stdout, styleDim, " (decided at "+r.At+"/)")
+		line += paint(w, styleDim, " (decided at "+r.At+"/)")
 	}
 	if !r.Exists {
-		line += paint(stdout, styleDim, " (no such path; classified by name)")
+		if isDir {
+			line += paint(w, styleDim, " (no such path; classified as directory)")
+		} else {
+			line += paint(w, styleDim, " (no such path; classified by name)")
+		}
+	} else if len(r.MixedChildren) > 0 {
+		line += paint(w, styleDim, " (contains "+strings.Join(r.MixedChildren, "/")+" children; run `ovnfs plan` to inspect)")
 	}
-	fmt.Fprintln(stdout, line)
-	return nil
+	fmt.Fprintln(w, line)
 }
 
 // planCmd prints how a launch elsewhere would recreate a folder or checkout.

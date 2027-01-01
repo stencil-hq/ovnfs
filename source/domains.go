@@ -46,6 +46,9 @@ func (d Dir) Lstat(p string) (os.FileInfo, error) { return os.Lstat(d.path(p)) }
 // ReadFile reads a root-relative regular file.
 func (d Dir) ReadFile(p string) ([]byte, error) { return os.ReadFile(d.path(p)) }
 
+// ReadDir lists direct entries of a root-relative directory.
+func (d Dir) ReadDir(p string) ([]os.DirEntry, error) { return os.ReadDir(d.path(p)) }
+
 // path joins a root-relative slash path to the host root.
 func (d Dir) path(p string) string { return filepath.Join(string(d), filepath.FromSlash(p)) }
 
@@ -313,21 +316,45 @@ func (d *Domains) For(p string) *domain {
 	return nil
 }
 
-// Discover opens repositories rooted at any directory on the way to p that the
-// view shows a .git entry in, for explaining a path no capture has walked.
+// Discover opens repositories rooted at any directory on the way to and including p
+// that the view shows a .git entry in, for explaining a path no capture has walked.
 func (d *Domains) Discover(view View, p string) {
-	parts := strings.Split(p, "/")
-	for n := 1; n < len(parts); n++ {
-		prefix := strings.Join(parts[:n], "/")
-		if d.IsRepoRoot(prefix) {
-			continue
-		}
-		if _, err := view.Lstat(prefix + "/.git"); err == nil {
-			if repo, err := git.Open(filepath.Join(d.root, filepath.FromSlash(prefix))); err == nil {
-				_ = d.add(Repo{Path: prefix, Module: d.moduleOf(prefix, repo)}, repo)
-			}
-		}
+	p = strings.Trim(path.Clean("/"+p), "/")
+	if p == "" {
+		return
 	}
+	parts := strings.Split(p, "/")
+	for n := 1; n <= len(parts); n++ {
+		d.discoverAt(view, strings.Join(parts[:n], "/"))
+	}
+}
+
+// discoverAt opens a repository rooted at prefix if view shows a .git entry there
+// and the opened repository's work tree matches the resolved target directory.
+func (d *Domains) discoverAt(view View, prefix string) {
+	if d.root == "" || prefix == "" || d.IsRepoRoot(prefix) {
+		return
+	}
+	if _, err := view.Lstat(prefix + "/.git"); err != nil {
+		return
+	}
+	target := filepath.Join(d.root, filepath.FromSlash(prefix))
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return
+	}
+	repo, err := git.Open(resolved)
+	if err != nil {
+		return
+	}
+	top := filepath.Clean(repo.Top)
+	if evalTop, err := filepath.EvalSymlinks(top); err == nil {
+		top = evalTop
+	}
+	if top != filepath.Clean(resolved) {
+		return
+	}
+	_ = d.add(Repo{Path: prefix, Module: d.moduleOf(prefix, repo)}, repo)
 }
 
 // Facts returns lazily evaluated rule facts for root-relative path p; info may be
@@ -336,13 +363,21 @@ func (d *Domains) Facts(view View, p string, info os.FileInfo) rules.Facts {
 	return &facts{dom: d.For(p), view: view, p: p, info: info, statted: info != nil}
 }
 
+// FactsAsDir is like Facts, but when the path does not exist in view and
+// assumeDir is true, Dir() reports true so directory-only rules and trailing-"/"
+// gitignore patterns evaluate as expected.
+func (d *Domains) FactsAsDir(view View, p string, info os.FileInfo, assumeDir bool) rules.Facts {
+	return &facts{dom: d.For(p), view: view, p: p, info: info, statted: info != nil, assumeDir: assumeDir}
+}
+
 // facts implements rules.Facts for one path.
 type facts struct {
-	dom     *domain
-	view    View
-	p       string
-	info    os.FileInfo
-	statted bool
+	dom       *domain
+	view      View
+	p         string
+	info      os.FileInfo
+	statted   bool
+	assumeDir bool
 }
 
 // stat reads metadata once; a missing path reports no facts rather than failing.
@@ -354,8 +389,14 @@ func (f *facts) stat() os.FileInfo {
 	return f.info
 }
 
-// Dir reports a real directory (a symlink to one is not).
-func (f *facts) Dir() bool { info := f.stat(); return info != nil && info.IsDir() }
+// Dir reports a real directory (a symlink to one is not), or assumeDir when missing.
+func (f *facts) Dir() bool {
+	info := f.stat()
+	if info == nil {
+		return f.assumeDir
+	}
+	return info.IsDir()
+}
 
 // Size is a regular file's length.
 func (f *facts) Size() int64 {

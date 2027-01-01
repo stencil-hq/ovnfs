@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -196,6 +197,19 @@ func (v overlayView) ReadFile(p string) ([]byte, error) {
 	}
 	defer f.Close()
 	return io.ReadAll(f)
+}
+
+// ReadDir lists direct entries of a merged directory.
+func (v overlayView) ReadDir(p string) ([]os.DirEntry, error) {
+	infos, err := v.fs.ReadDir(p)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]os.DirEntry, len(infos))
+	for i, info := range infos {
+		entries[i] = fs.FileInfoToDirEntry(info)
+	}
+	return entries, nil
 }
 
 // leafSet is the set of leaves (files, symlinks, empty directories) layers are

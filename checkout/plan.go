@@ -52,6 +52,7 @@ func (r *Registry) Explain(ctx context.Context, args api.ExplainArgs) (api.Expla
 	var (
 		dec    rules.Decision
 		exists bool
+		mixed  []string
 		p      string
 	)
 	if args.Checkout != "" {
@@ -72,7 +73,7 @@ func (r *Registry) Explain(ctx context.Context, args api.ExplainArgs) (api.Expla
 		if err := r.Enter(args.Checkout, &s); err != nil {
 			return api.ExplainReply{}, err
 		}
-		dec, exists = source.Explain(overlayView{s.FS}, h.base.view.Domains(), set, p)
+		dec, exists, mixed = source.ExplainWithOptions(overlayView{s.FS}, h.base.view.Domains(), set, p, args.IsDir)
 		s.Done()
 		if !exists && len(args.Rules) == 0 {
 			// Missing revision paths no longer have the facts that hid them.
@@ -103,9 +104,9 @@ func (r *Registry) Explain(ctx context.Context, args api.ExplainArgs) (api.Expla
 		p = cleanRel(filepath.ToSlash(rel))
 		view := source.Dir(root)
 		domains.Discover(view, p)
-		dec, exists = source.Explain(view, domains, m.Rules, p)
+		dec, exists, mixed = source.ExplainWithOptions(view, domains, m.Rules, p, args.IsDir)
 	}
-	return api.ExplainReply{Path: p, Class: string(dec.Class), Rule: api.Rule{Class: string(dec.Rule.Class), Text: dec.Rule.Text, Origin: dec.Rule.Origin}, At: dec.At, Exists: exists}, nil
+	return api.ExplainReply{Path: p, Class: string(dec.Class), Rule: api.Rule{Class: string(dec.Rule.Class), Text: dec.Rule.Text, Origin: dec.Rule.Origin}, At: dec.At, Exists: exists, MixedChildren: mixed}, nil
 }
 
 // cleanRel normalizes a root-relative slash path.

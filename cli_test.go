@@ -381,3 +381,72 @@ func TestScopeLsReply(t *testing.T) {
 		t.Fatalf("orphan scope = %+v", orphans)
 	}
 }
+
+func TestPrintExplain(t *testing.T) {
+	if !slices.Contains(api.Features, "explain.is_dir") {
+		t.Fatalf("api.Features = %v, missing explain.is_dir", api.Features)
+	}
+	tests := []struct {
+		name  string
+		reply api.ExplainReply
+		isDir bool
+		want  []string
+		no    []string
+	}{
+		{
+			name: "missing name-only",
+			reply: api.ExplainReply{
+				Path: "node_modules", Class: "source", At: "node_modules", Exists: false,
+				Rule: api.Rule{Class: "source", Text: "*", Origin: "builtin:8"},
+			},
+			want: []string{"source", "builtin:8", "(no such path; classified by name)"},
+			no:   []string{"classified as directory", "ovnfs plan"},
+		},
+		{
+			name: "missing dir with ancestor decision",
+			reply: api.ExplainReply{
+				Path: "node_modules/sub", Class: "cache", At: "node_modules", Exists: false,
+				Rule: api.Rule{Class: "cache", Text: "dir & node_modules", Origin: "builtin:4"},
+			},
+			isDir: true,
+			want:  []string{"cache", "(decided at node_modules/)", "(no such path; classified as directory)"},
+			no:    []string{"classified by name"},
+		},
+		{
+			name: "existing mixed dir",
+			reply: api.ExplainReply{
+				Path: "build", Class: "source", At: "build", Exists: true,
+				Rule:          api.Rule{Class: "source", Text: "*", Origin: "builtin:8"},
+				MixedChildren: []string{"cache", "local"},
+			},
+			want: []string{"source", "(contains cache/local children; run `ovnfs plan` to inspect)"},
+			no:   []string{"'ovnfs plan'", "no such path"},
+		},
+		{
+			name: "existing pure dir",
+			reply: api.ExplainReply{
+				Path: "src", Class: "source", At: "src", Exists: true,
+				Rule: api.Rule{Class: "source", Text: "*", Origin: "builtin:8"},
+			},
+			want: []string{"source", "builtin:8"},
+			no:   []string{"contains ", "no such path"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out strings.Builder
+			printExplain(&out, tt.reply, tt.isDir)
+			got := out.String()
+			for _, w := range tt.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("printExplain = %q, want substring %q", got, w)
+				}
+			}
+			for _, bad := range tt.no {
+				if strings.Contains(got, bad) {
+					t.Errorf("printExplain = %q, unexpected substring %q", got, bad)
+				}
+			}
+		})
+	}
+}

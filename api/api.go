@@ -28,10 +28,11 @@ var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob"
 // "fork.session" (ForkArgs.Session), "rm.if_id" (RmArgs.IfID),
 // "rm.if_touched" (RmArgs.IfTouched), "drop.if_unused" (DropArgs.IfUnused,
 // with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls),
-// and "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch).
+// "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch),
+// and "explain.is_dir" (ExplainArgs.IsDir).
 var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snapshots", "prune.sticky_snapshots", "stop.keep_mount",
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
-	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice}
+	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice, "explain.is_dir"}
 
 // FeatureTouchSplice advertises binary post-merge splice batches to the local omp daemon.
 const FeatureTouchSplice = "touch.splice"
@@ -417,16 +418,18 @@ type ExplainArgs struct {
 	Dir      string   `json:"dir,omitempty"`
 	Checkout string   `json:"checkout,omitempty"`
 	Path     string   `json:"path"`
+	IsDir    bool     `json:"is_dir,omitempty"`
 	Rules    []string `json:"rules,omitempty"`
 }
 
 // ExplainReply names the deciding rule; At is the ancestor that decided when it is not Path.
 type ExplainReply struct {
-	Path   string `json:"path"`
-	Class  string `json:"class"`
-	Rule   Rule   `json:"rule"`
-	At     string `json:"at"`
-	Exists bool   `json:"exists"`
+	Path          string   `json:"path"`
+	Class         string   `json:"class"`
+	Rule          Rule     `json:"rule"`
+	At            string   `json:"at"`
+	Exists        bool     `json:"exists"`
+	MixedChildren []string `json:"mixed_children,omitempty"`
 }
 
 // AttachArgs makes a checkout (or a folder, captured now) appear on another machine.
