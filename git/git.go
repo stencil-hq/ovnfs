@@ -304,6 +304,43 @@ func (r *Repo) LsTree(ctx context.Context, tree string) ([]TreeEntry, error) {
 	return r.lsTree(ctx, tree, false)
 }
 
+// DiffTreePaths returns the leaf paths whose mode or object ID differs between
+// base and tip (either may be a commit or tree name, or "" for the empty tree).
+// Only commit and tree objects are read; blobs are never opened, and gitlinks
+// (160000) are included alongside regular files and symlinks.
+func (r *Repo) DiffTreePaths(ctx context.Context, base, tip string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var paths []string
+	err := r.sessionObjects(func(s *rev.Source, objects *repo.Objects) error {
+		resolve := func(name string) (object.ID, error) {
+			if name == "" {
+				return objects.Format().Zero(), nil
+			}
+			return rev.Resolve(s, name+"^{tree}", rev.Options{})
+		}
+		a, err := resolve(base)
+		if err != nil {
+			return err
+		}
+		b, err := resolve(tip)
+		if err != nil {
+			return err
+		}
+		changes, err := objects.DiffTrees(a, b)
+		if err != nil {
+			return err
+		}
+		paths = make([]string, len(changes))
+		for i, c := range changes {
+			paths[i] = c.Path
+		}
+		return nil
+	})
+	return paths, err
+}
+
 // lsTree is `git ls-tree -r --full-tree [-l] <tree>`; sizes adds blob sizes.
 func (r *Repo) lsTree(ctx context.Context, tree string, sizes bool) (entries []TreeEntry, err error) {
 	err = r.sessionObjects(func(s *rev.Source, objects *repo.Objects) error {

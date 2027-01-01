@@ -4,6 +4,7 @@ package rules
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -67,6 +68,93 @@ func (r Rule) String() string {
 // Matches reports whether the rule's predicate holds for path p; a zero Rule matches nothing.
 func (r Rule) Matches(p string, f Facts) bool {
 	return r.expr != nil && r.expr.eval(p, f)
+}
+
+// zeroFacts answers false/0 to every fact query; used for pure path globs.
+type zeroFacts struct{}
+
+func (zeroFacts) Dir() bool      { return false }
+func (zeroFacts) Size() int64    { return 0 }
+func (zeroFacts) Tracked() bool  { return false }
+func (zeroFacts) Ignored() bool  { return false }
+func (zeroFacts) CacheDir() bool { return false }
+func (zeroFacts) VenvDir() bool  { return false }
+
+// dirFacts answers Dir() == true and false/0 to all other fact queries.
+type dirFacts struct{ zeroFacts }
+
+func (dirFacts) Dir() bool { return true }
+
+// PathMatcher is a compiled pure path glob (gitignore / ovnfs glob syntax).
+type PathMatcher struct {
+	glob globNode
+}
+
+// CompilePathPattern compiles a pure ovnfs path glob, rejecting boolean
+// operators, fact keywords (such as tracked or dir) and size comparisons.
+func CompilePathPattern(pattern string) (PathMatcher, error) {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return PathMatcher{}, fmt.Errorf("empty pattern")
+	}
+	toks, err := lex(pattern)
+	if err != nil {
+		return PathMatcher{}, err
+	}
+	if len(toks) != 1 || toks[0].kind != tokWord {
+		return PathMatcher{}, fmt.Errorf("pattern %q must be a single path glob", pattern)
+	}
+	if _, isKW := keywords[toks[0].text]; isKW {
+		return PathMatcher{}, fmt.Errorf("pattern %q must be a path glob, not a rule keyword", pattern)
+	}
+	n, err := compileGlob(toks[0].text)
+	if err != nil {
+		return PathMatcher{}, err
+	}
+	return PathMatcher{glob: n.(globNode)}, nil
+}
+
+// ValidatePathPattern checks that pattern is a valid pure ovnfs path glob.
+func ValidatePathPattern(pattern string) error {
+	_, err := CompilePathPattern(pattern)
+	return err
+}
+
+// Match reports whether root-relative slash path p matches the compiled glob;
+// a zero PathMatcher matches nothing. isDir reports whether p itself is a
+// directory. For directory-only globs (trailing "/"), every strict ancestor
+// prefix of p is checked with Dir() == true, and p itself is checked with
+// Dir() == true only when isDir is true; otherwise p is matched directly.
+func (m PathMatcher) Match(p string, isDir bool) bool {
+	if len(m.glob.segs) == 0 {
+		return false
+	}
+	p = strings.Trim(path.Clean("/"+p), "/")
+	if p == "" {
+		return false
+	}
+	if !m.glob.dirOnly {
+		return m.glob.eval(p, zeroFacts{})
+	}
+	for i := 0; ; {
+		j := strings.IndexByte(p[i:], '/')
+		if j < 0 {
+			return isDir && m.glob.eval(p, dirFacts{})
+		}
+		if m.glob.eval(p[:i+j], dirFacts{}) {
+			return true
+		}
+		i += j + 1
+	}
+}
+
+// MatchPath reports whether a root-relative slash path matches a pure ovnfs path glob.
+func MatchPath(pattern, p string, isDir bool) (bool, error) {
+	m, err := CompilePathPattern(pattern)
+	if err != nil {
+		return false, err
+	}
+	return m.Match(p, isDir), nil
 }
 
 // ParseLine parses one `<class> <predicate>` line (an optional trailing

@@ -264,6 +264,9 @@ rules: |
   source  .env.local          # carry one ignored file
   local   data/**             # keep the dataset here
   hidden  *.log & !tracked
+protect:
+  - docs/not-to-do.md
+  - .omp/skills/
 cache:
   node_modules: { rebuild: bun install --frozen-lockfile, key: [bun.lock] }
   web/.next: { rebuild: bun run build, key: [package.json] }
@@ -275,6 +278,7 @@ env:
 | key | type | meaning |
 | --- | --- | --- |
 | `rules` | block of rule lines | classification rules, checked before the user file's and the built-ins |
+| `protect` | list of path globs | paths that `apply` and `land` refuse to modify unless `--allow-protected` is passed |
 | `cache.ROOT.rebuild` | string | command that recreates cache root ROOT on another machine |
 | `cache.ROOT.key` | list of paths | files whose content identifies ROOT's contents |
 | `env.image` | string | environment the checkout should run in |
@@ -299,6 +303,16 @@ env:
 Blank lines and lines starting with `#` are skipped; `#` after whitespace
 starts a comment, so `a#b` stays a glob. `explain` names a rule by file and
 line (`.o2/ovnfs.yml:3`).
+
+`protect` is a list of pure path globs (no boolean operators, fact keywords or
+size comparisons) frozen into each checkout's lock. It uses the same glob
+syntax as `rules`: a slash-free glob matches by base name at any depth
+(`SKILL.md`), a leading or inner `/` anchors it to the source root
+(`docs/not-to-do.md`, `/skills/`), `**` spans zero or more components
+(`**/skills/`), and a trailing `/` matches that directory and everything below
+it (`.omp/skills/`, `docs/*/`). When a checkout modifies any protected path,
+`apply` (including `--dry-run` and `--branch`) and `land` refuse with code
+`conflict` before writing anything unless `--allow-protected` is passed.
 
 `state` and `mount` take an absolute path or one starting with `~/`, and are
 read by every `ovnfs` command before it reaches the daemon, so changing them
@@ -347,22 +361,22 @@ ovnfs config unset cache.node_modules.rebuild
 ovnfs config edit --global
 ```
 
-The keys are `rules`, `cache.ROOT.rebuild`, `cache.ROOT.key`, `env.image`,
+The keys are `rules`, `protect`, `cache.ROOT.rebuild`, `cache.ROOT.key`, `env.image`,
 `env.setup` and the daemon settings `state`, `mount`, `proto`, `memory`,
 `fsync`, `blob_cache`, `atime`, `allow_other`, `nfs_io_size`, `nfs_nointr`, `nfs_xattrs`,
 `git_remotes`, `git_hooks`, `local` and `stale_purge`.
 A cache root may hold dots (`cache.web/.next.key`) and matches its entry
 however it is spelled (`cache.web/dist.rebuild` finds `./web/dist`).
-`rules`, `env.setup` and
+`rules`, `protect`, `env.setup` and
 `cache.ROOT.key` take several values, one rule line or item each, and
 `set --append` adds to them; every other key takes one.
 
 `--local` picks the `.o2/ovnfs.yml` at the source root of the current
 directory, `--global` picks `~/.o2/ovnfs.yml`. Without either, `list` prints
 the settings of both as `KEY=VALUE`, the folder's first, and `get` prints a
-key's values as a checkout opened here would take them: rules from both files,
-a `cache.ROOT` field from the first file with an entry for ROOT, any other key
-from the first file that sets it. Writes go to the folder's file, except daemon
+key's values as a checkout opened here would take them: `rules` and `protect`
+from both files, a `cache.ROOT` field from the first file with an entry for
+ROOT, any other key from the first file that sets it. Writes go to the folder's file, except daemon
 settings, which go to the user's. `--show-origin` prefixes each value with its
 file and a tab; `--json` prints `[{"file", "key", "value"}, …]`.
 
@@ -392,7 +406,8 @@ ovnfs does not act on it.
 ### Precedence and errors
 
 Rules concatenate (`--rule`, folder file, user file, built-ins) and the first
-match wins. A folder `cache` entry replaces the user entry with the same key;
+match wins; `protect` patterns likewise concatenate (folder file, then user
+file). A folder `cache` entry replaces the user entry with the same key;
 `env.image` and `env.setup` each replace the user's when set. A folder whose
 source root is the home directory reads `~/.o2/ovnfs.yml` once, as its own
 file. Parsing is strict: unknown keys, a list for `rules`, wrong types and

@@ -633,10 +633,11 @@ func (cmd *diffCmd) Run(c *cli) error {
 
 // applyCmd merges a checkout back into its source and fails when conflicts were left.
 type applyCmd struct {
-	Checkout string `arg:"" name:"CHECKOUT" help:"checkout to merge back" completion-predictor:"checkout"`
-	DryRun   bool   `name:"dry-run" help:"report without writing"`
-	Atomic   bool   `name:"atomic" help:"write nothing unless every path merges without a conflict"`
-	Branch   string `name:"branch" help:"fetch commits as this branch, files untouched (land moves the checked-out branch with its files)"`
+	Checkout       string `arg:"" name:"CHECKOUT" help:"checkout to merge back" completion-predictor:"checkout"`
+	DryRun         bool   `name:"dry-run" help:"report without writing"`
+	Atomic         bool   `name:"atomic" help:"write nothing unless every path merges without a conflict"`
+	AllowProtected bool   `name:"allow-protected" help:"allow applying changes to paths matched by protect rules"`
+	Branch         string `name:"branch" help:"fetch commits as this branch, files untouched (land moves the checked-out branch with its files)"`
 }
 
 func (cmd *applyCmd) Run(c *cli) error {
@@ -644,10 +645,11 @@ func (cmd *applyCmd) Run(c *cli) error {
 	if err != nil {
 		return err
 	}
-	a := api.ApplyArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Branch: cmd.Branch, Atomic: cmd.Atomic, Touch: touch}
+	a := api.ApplyArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Branch: cmd.Branch, Atomic: cmd.Atomic, AllowProtected: cmd.AllowProtected, Touch: touch}
 	r, err := call[api.ApplyReply](c, "apply", a)
 	if err != nil {
-		return c.predates(err, a.Atomic, "apply.atomic", "apply --atomic")
+		err = c.predates(err, a.Atomic, "apply.atomic", "apply --atomic")
+		return c.predates(err, a.AllowProtected, "apply.allow_protected", "apply --allow-protected")
 	}
 	advice := mergeAdvice{
 		resolve: fmt.Sprintf("resolve them, then run `%s` again", paint(stderr, styleAccent, "ovnfs apply "+a.Checkout)),
@@ -666,11 +668,12 @@ func (cmd *applyCmd) Run(c *cli) error {
 // landCmd puts a checkout's commits on the branch checked out in its folder
 // and fails when it refused to.
 type landCmd struct {
-	Checkout  string `arg:"" name:"CHECKOUT" help:"checkout whose commits to land" completion-predictor:"checkout"`
-	DryRun    bool   `name:"dry-run" help:"report without writing"`
-	Markers   bool   `name:"markers" help:"where a file conflicts with the folder's uncommitted edits, write conflict markers there instead of refusing"`
-	Rebase    bool   `name:"rebase" help:"replay a clean checkout's commits onto the moved branch without rewriting the checkout"`
-	SkipDirty bool   `name:"skip-dirty" help:"land the commits although the checkout holds uncommitted changes, leaving those there"`
+	Checkout       string `arg:"" name:"CHECKOUT" help:"checkout whose commits to land" completion-predictor:"checkout"`
+	DryRun         bool   `name:"dry-run" help:"report without writing"`
+	Markers        bool   `name:"markers" help:"where a file conflicts with the folder's uncommitted edits, write conflict markers there instead of refusing"`
+	Rebase         bool   `name:"rebase" help:"replay a clean checkout's commits onto the moved branch without rewriting the checkout"`
+	SkipDirty      bool   `name:"skip-dirty" help:"land the commits although the checkout holds uncommitted changes, leaving those there"`
+	AllowProtected bool   `name:"allow-protected" help:"allow landing changes to paths matched by protect rules"`
 }
 
 func (cmd *landCmd) Run(c *cli) error {
@@ -678,11 +681,12 @@ func (cmd *landCmd) Run(c *cli) error {
 	if err != nil {
 		return err
 	}
-	a := api.LandArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Markers: cmd.Markers, Rebase: cmd.Rebase, SkipDirty: cmd.SkipDirty, Touch: touch}
+	a := api.LandArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Markers: cmd.Markers, Rebase: cmd.Rebase, SkipDirty: cmd.SkipDirty, AllowProtected: cmd.AllowProtected, Touch: touch}
 	r, err := call[api.LandReply](c, "land", a)
 	if err != nil {
 		err = c.predates(c.predates(err, true, "land", "land"), a.Rebase, "land.rebase", "land --rebase")
-		return c.predates(err, a.SkipDirty, "land.skip_dirty", "land --skip-dirty")
+		err = c.predates(err, a.SkipDirty, "land.skip_dirty", "land --skip-dirty")
+		return c.predates(err, a.AllowProtected, "land.allow_protected", "land --allow-protected")
 	}
 	again := paint(stderr, styleAccent, "ovnfs land "+a.Checkout)
 	if c.json {

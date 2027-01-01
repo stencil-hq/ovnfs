@@ -8,6 +8,7 @@ import (
 
 	"github.com/stencil-hq/ovnfs/api"
 	"github.com/stencil-hq/ovnfs/git"
+	"github.com/stencil-hq/ovnfs/store"
 )
 
 // Land puts a checkout's commits on the branch checked out in its folder: what
@@ -159,6 +160,16 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 		}
 		return reply, err
 	}
+	if !args.AllowProtected && len(h.base.lock.Protect) > 0 {
+		targets := make([]protectedTarget, len(plan.changed))
+		for i, c := range plan.changed {
+			leaf, _ := h.base.view.Leaf(c.Path)
+			targets[i] = protectedTarget{path: c.Path, isDir: leaf.Mode == store.ModeDir}
+		}
+		if err := checkProtected(h, targets, false); err != nil {
+			return api.LandReply{}, err
+		}
+	}
 	for _, captured := range h.base.view.Repos() {
 		if captured.Path == "" && captured.Head != "" && captured.Head != old && !plan.replayed {
 			if plan.captured, err = gitLeaves(ctx, private, captured.Head); err != nil {
@@ -178,7 +189,7 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 			return api.LandReply{}, codedTransfer(err)
 		}
 	}
-	files, err := r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, land: &plan, changes: changes})
+	files, err := r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, allowProtected: args.AllowProtected, land: &plan, changes: changes})
 	if err != nil {
 		return api.LandReply{}, err
 	}

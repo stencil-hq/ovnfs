@@ -496,6 +496,12 @@ against that version instead of the capture, so it brings only what the
 checkout changed since: a line applied and then edited again does not conflict
 with itself, and a file you changed back in the folder stays as you left it.
 
+When the checkout's manifest sets [`protect`](configuration.md#configuration-file),
+`apply` (including `--dry-run` and `--branch`) refuses with `conflict` before
+writing any file, snapshot or git object if a matched path changed. Pass
+`--allow-protected` (`allow_protected`, feature `apply.allow_protected`) to
+apply protected paths intentionally.
+
 ## Landing commits: `land`
 
 `land CHECKOUT [--dry-run]` puts the commits made in a checkout on the branch
@@ -520,7 +526,10 @@ carry them along. With no commit to land, the refusal points to `apply`.
 Land also refuses before it writes anything: when the folder's HEAD is detached
 (`apply --branch NAME` then brings the commits as a branch), when the branch
 holds commits the checkout's are not based on (rebase inside the checkout, as
-the message spells out), when the commits' paths have staged changes, and when
+the message spells out), when the commits' paths have staged changes, when a
+commit modifies a path matched by [`protect`](configuration.md#configuration-file)
+(refusing with `conflict` before copying objects unless `--allow-protected`,
+feature `land.allow_protected`, is passed), and when
 a file would conflict with the folder's uncommitted edits. For that last case
 `land --markers` merges anyway and writes the conflict markers into the folder,
 as apply does, leaving the branch where it is: resolve them and land again.

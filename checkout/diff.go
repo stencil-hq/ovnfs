@@ -16,6 +16,7 @@ import (
 	"github.com/stencil-hq/ovnfs/git"
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
 	"github.com/stencil-hq/ovnfs/overlay"
+	"github.com/stencil-hq/ovnfs/rules"
 	"github.com/stencil-hq/ovnfs/source"
 	"github.com/stencil-hq/ovnfs/store"
 )
@@ -515,6 +516,97 @@ func backtrack(trace [][]int32, n, m int) []byte {
 // head is the prefix binary detection inspects, as git does.
 func head(b []byte) []byte { return b[:min(len(b), 8000)] }
 
+// protectedTarget pairs a changed root-relative path with whether it is a directory.
+type protectedTarget struct {
+	path  string
+	isDir bool
+}
+
+// matchProtectedPaths compiles patterns once and returns the sorted unique paths
+// matched by any protect pattern. Any invalid pattern fails closed.
+func matchProtectedPaths(targets []protectedTarget, patterns []string) ([]string, error) {
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	matchers := make([]rules.PathMatcher, len(patterns))
+	for i, pat := range patterns {
+		m, err := rules.CompilePathPattern(pat)
+		if err != nil {
+			return nil, fmt.Errorf("invalid protect pattern %q: %w", pat, err)
+		}
+		matchers[i] = m
+	}
+	var blocked []string
+	for _, t := range targets {
+		for _, m := range matchers {
+			if m.Match(t.path, t.isDir) {
+				blocked = append(blocked, t.path)
+				break
+			}
+		}
+	}
+	slices.Sort(blocked)
+	return slices.Compact(blocked), nil
+}
+
+// checkProtected refuses targets matched by the checkout's frozen protect patterns
+// unless allowProtected is set. Any invalid pattern fails closed.
+func checkProtected(h *checkoutRecord, targets []protectedTarget, allowProtected bool) error {
+	if allowProtected || len(h.base.lock.Protect) == 0 {
+		return nil
+	}
+	blocked, err := matchProtectedPaths(targets, h.base.lock.Protect)
+	if err != nil {
+		return failure("invalid", "%v", err)
+	}
+	if len(blocked) > 0 {
+		return failure("conflict", "protected path(s) modified in checkout %s: %s (pass --allow-protected to override)", h.meta.Name, pathList(blocked))
+	}
+	return nil
+}
+
+// branchChangedPaths lists the paths modified between the target branch (or the
+// checkout's base commit when the branch does not yet exist) and the checkout's HEAD.
+func (r *Registry) branchChangedPaths(ctx context.Context, h *checkoutRecord, repo *git.Repo, gitdir, branch string) ([]string, error) {
+	private, err := git.OpenPrivate(gitdir)
+	if err != nil {
+		return nil, coded(err)
+	}
+	tip, err := private.Head(ctx)
+	if err != nil {
+		return nil, coded(err)
+	}
+	if tip == "" {
+		return nil, nil
+	}
+	baseCommit, err := repo.BranchCommit(branch)
+	if err != nil {
+		return nil, coded(err)
+	}
+	if baseCommit == "" {
+		for _, captured := range h.base.view.Repos() {
+			if captured.Path == "" && captured.Head != "" {
+				baseCommit = captured.Head
+				break
+			}
+		}
+		if baseCommit == "" {
+			baseCommit, err = repo.Head(ctx)
+			if err != nil {
+				return nil, coded(err)
+			}
+		}
+	}
+	if baseCommit == tip {
+		return nil, nil
+	}
+	paths, err := private.DiffTreePaths(ctx, baseCommit, tip)
+	if err != nil {
+		return nil, coded(err)
+	}
+	return paths, nil
+}
+
 // Apply merges a checkout's source changes back into the folder it came from, three-way
 // against the base capture: paths unchanged in the folder take the checkout's version,
 // text files changed on both sides are merged, with conflict markers where both changed
@@ -553,7 +645,7 @@ func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyRepl
 			return api.ApplyReply{}, coded(err)
 		}
 		var leaves map[string]store.File
-		reply, err := r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: args.Atomic, changes: changes, leaves: &leaves})
+		reply, err := r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: args.Atomic, allowProtected: args.AllowProtected, changes: changes, leaves: &leaves})
 		if err != nil || args.DryRun || len(reply.Conflicts) != 0 {
 			return reply, err
 		}
@@ -570,6 +662,19 @@ func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyRepl
 		return api.ApplyReply{}, failure("invalid", "checkout %s has no git directory; --branch needs a repository source", h.meta.Name)
 	}
 	gitdir := r.gitdirPath(h.meta.dir())
+	if !args.AllowProtected && len(h.base.lock.Protect) > 0 {
+		paths, err := r.branchChangedPaths(ctx, h, repo, gitdir, args.Branch)
+		if err != nil {
+			return api.ApplyReply{}, err
+		}
+		targets := make([]protectedTarget, len(paths))
+		for i, p := range paths {
+			targets[i] = protectedTarget{path: p, isDir: false}
+		}
+		if err := checkProtected(h, targets, false); err != nil {
+			return api.ApplyReply{}, err
+		}
+	}
 	commit, updated, err := repo.FetchBranch(ctx, gitdir, args.Branch, args.DryRun)
 	if conflict, ok := errors.AsType[*git.BranchConflict](err); ok {
 		advice := "choose a different branch name"
@@ -641,9 +746,10 @@ func (r *Registry) lockFolderMerge(ctx context.Context, h *checkoutRecord) (func
 type mergeOptions struct {
 	dryRun bool
 	// atomic writes nothing unless a first pass finds no conflict.
-	atomic  bool
-	land    *landFiles
-	changes *changeLog
+	atomic         bool
+	allowProtected bool
+	land           *landFiles
+	changes        *changeLog
 	// leaves, when set, receives the checkout's source leaves the merge reads:
 	// its snapshot's.
 	leaves *map[string]store.File
@@ -658,10 +764,11 @@ func (r *Registry) mergeFiles(ctx context.Context, h *checkoutRecord, o mergeOpt
 		return api.ApplyReply{}, err
 	}
 	// The snapshot outlives only a merge that left something in the folder to
-	// come back to: an error, or conflicts that were written.
+	// come back to: an error after writing, or conflicts that were written.
 	id := snap.Snapshot.ID
+	drop := false
 	defer func() {
-		if o.dryRun || reply.Refused || err == nil && len(reply.Conflicts) == 0 {
+		if o.dryRun || reply.Refused || drop || err == nil && len(reply.Conflicts) == 0 {
 			if dropErr := r.Drop(context.WithoutCancel(ctx), api.DropArgs{Snapshot: id}); dropErr != nil && err == nil {
 				reply, err = api.ApplyReply{}, dropErr
 			}
@@ -710,6 +817,19 @@ func (r *Registry) mergeFiles(ctx context.Context, h *checkoutRecord, o mergeOpt
 			return api.ApplyReply{}, coded(err)
 		}
 		baseRead, theirRead = o.land.readBase, o.land.readTheirs
+	}
+	if !o.allowProtected && len(h.base.lock.Protect) > 0 {
+		targets := make([]protectedTarget, len(changes))
+		for i, c := range changes {
+			targets[i] = protectedTarget{
+				path:  c.Path,
+				isDir: from[c.Path].Mode == store.ModeDir || to[c.Path].Mode == store.ModeDir,
+			}
+		}
+		if protectErr := checkProtected(h, targets, false); protectErr != nil {
+			drop = true
+			return api.ApplyReply{}, protectErr
+		}
 	}
 	s := sides{ours: "in the source folder", theirs: "in the checkout",
 		labels: git.Labels{Ours: "folder", Base: "base", Theirs: "checkout " + h.meta.Name}}

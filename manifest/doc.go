@@ -24,7 +24,7 @@ type Setting struct {
 }
 
 // Doc is one manifest file as `ovnfs config` reads and edits it, by dotted key:
-// rules, cache.ROOT.rebuild, cache.ROOT.key, env.image, env.setup and the
+// rules, protect, cache.ROOT.rebuild, cache.ROOT.key, env.image, env.setup and the
 // daemon settings (see [UserOnly]). Edits change the parsed YAML in place, so
 // comments survive [Doc.Save]; blank lines and indentation are normalised.
 type Doc struct {
@@ -123,11 +123,11 @@ func (d *Doc) List() ([]Setting, error) {
 }
 
 // Resolve returns key's values as a checkout opened on the folder takes them
-// from docs, highest precedence first (see [Load]): rules from every file in
-// turn; a cache.ROOT field from the first file with an entry for ROOT, since
-// an entry replaces lower ones whole; any other key from the first file that
-// sets it, an empty string counting as unset. It fails on an unknown key or a
-// file that does not load.
+// from docs, highest precedence first (see [Load]): rules and protect from
+// every file in turn; a cache.ROOT field from the first file with an entry for
+// ROOT, since an entry replaces lower ones whole; any other key from the first
+// file that sets it, an empty string counting as unset. It fails on an unknown
+// key or a file that does not load.
 func Resolve(key string, docs ...*Doc) ([]Setting, error) {
 	k, err := parseKey(key)
 	if err != nil {
@@ -140,7 +140,7 @@ func Resolve(key string, docs ...*Doc) ([]Setting, error) {
 		}
 		n := d.node(k.path)
 		switch {
-		case k.kind == lines:
+		case k.kind == lines || k.name == "protect":
 			out = append(out, d.settings(k.name, n)...)
 		case k.path[0] == "cache":
 			if d.node(k.path[:2]) != nil {
@@ -153,7 +153,7 @@ func Resolve(key string, docs ...*Doc) ([]Setting, error) {
 	return out, nil
 }
 
-// Set replaces key's value. rules, env.setup and cache.ROOT.key take any
+// Set replaces key's value. rules, protect, env.setup and cache.ROOT.key take any
 // number of values (rule lines, list items); any other key exactly one.
 func (d *Doc) Set(key string, values ...string) error {
 	k, err := parseKey(key)
@@ -167,14 +167,14 @@ func (d *Doc) Set(key string, values ...string) error {
 	return nil
 }
 
-// Append adds values after the current ones of rules, env.setup or cache.ROOT.key.
+// Append adds values after the current ones of rules, protect, env.setup or cache.ROOT.key.
 func (d *Doc) Append(key string, values ...string) error {
 	k, err := parseKey(key)
 	if err != nil {
 		return err
 	}
 	if k.kind == scalar {
-		return fmt.Errorf("%s takes one value; only rules, env.setup and cache.ROOT.key take more", k.name)
+		return fmt.Errorf("%s takes one value; only rules, protect, env.setup and cache.ROOT.key take more", k.name)
 	}
 	switch n := d.ensure(k.path); {
 	case k.kind == list && n.Kind == yaml.SequenceNode:
@@ -366,7 +366,7 @@ type kind uint8
 
 const (
 	scalar kind = iota // one string, or a daemon setting's bool or int
-	list               // a sequence of strings: env.setup, cache.ROOT.key
+	list               // a sequence of strings: protect, env.setup, cache.ROOT.key
 	lines              // rules: a literal block of rule lines
 )
 
@@ -384,6 +384,8 @@ func parseKey(name string) (key, error) {
 	switch name {
 	case "rules":
 		return key{name: name, path: []string{"rules"}, kind: lines}, nil
+	case "protect":
+		return key{name: name, path: []string{"protect"}, kind: list}, nil
 	case "env.image":
 		return key{name: name, path: []string{"env", "image"}}, nil
 	case "env.setup":
