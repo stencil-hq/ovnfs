@@ -55,6 +55,17 @@ func (n *nodeFS) Lstat(name string) (os.FileInfo, error) {
 	return n.linked(name, info), nil
 }
 
+// Lookup is Lstat of p that also returns the entry's id and remembers its
+// path. Resolving the id afresh on the next open can load a cold upper's
+// entire index just to read one file.
+func (n *nodeFS) Lookup(p string) (os.FileInfo, uint64, error) {
+	info, id, err := n.rt.lookup(p)
+	if err != nil {
+		return nil, 0, err
+	}
+	return n.linked(p, info), id, nil
+}
+
 // linked returns a symlink's info as a [link]; other infos pass through.
 func (n *nodeFS) linked(p string, info os.FileInfo) os.FileInfo {
 	if info.Mode()&os.ModeSymlink == 0 {

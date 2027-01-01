@@ -145,11 +145,10 @@ func (x *exportFS) child(parent uint64, name string) (string, gofuse.Status) {
 
 // entry describes p as a kernel dentry with short cache lifetimes.
 func (x *exportFS) entry(p string, out *gofuse.EntryOut) gofuse.Status {
-	info, err := x.nodes.Lstat(p)
+	info, ino, err := x.nodes.Lookup(p)
 	if err != nil {
 		return errno(err)
 	}
-	ino := x.nodes.IDOf(p, info)
 	if ino == 0 {
 		return gofuse.EIO
 	}
@@ -824,8 +823,8 @@ func (x *exportFS) readDir(in *gofuse.ReadIn, out *gofuse.DirEntryList, plus boo
 // the kernel then looks it up on use.
 func (x *exportFS) lookupEntry(dir string, e dirEntry, eo *gofuse.EntryOut) {
 	p := path.Join(dir, e.name)
-	info, err := x.nodes.Lstat(p)
-	if err != nil || x.nodes.IDOf(p, info) != e.ino {
+	info, ino, err := x.nodes.Lookup(p)
+	if err != nil || ino != e.ino {
 		return
 	}
 	eo.NodeId = e.ino
