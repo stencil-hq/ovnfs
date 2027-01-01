@@ -240,3 +240,6 @@ func smbClientPort() int {
 	}
 	return 0
 }
+
+// findOrphanMounts has no Unix mount-table orphan inspection on Windows.
+func findOrphanMounts(string, string, bool) []orphanMount { return nil }

@@ -57,3 +57,62 @@ func TestNFSMountMismatch(t *testing.T) {
 		})
 	}
 }
+
+func TestParseNFSMountReports(t *testing.T) {
+	// Duplicate source keys must both survive decoding so a second mount from
+	// the same source cannot hide the target mount or an orphaned mount.
+	const duplicateSources = `{
+		"127.0.0.1:/": {
+			"Mount Point": "/mounted",
+			"Current mount parameters": {
+				"General mount flags": {"Flags": ["noatime", "nobrowse"]},
+				"NFS parameters": ["vers=3", "port=2049", "rsize=131072", "wsize=131072"]
+			},
+			"Status flags": {"Flags": []}
+		},
+		"127.0.0.1:/": {
+			"Mount Point": "/mounted.busy-20260101T000000Z",
+			"Current mount parameters": {
+				"General mount flags": {"Flags": ["noatime", "nobrowse"]},
+				"NFS parameters": ["vers=3", "port=2049", "rsize=131072", "wsize=131072"]
+			},
+			"Status flags": {"Flags": ["not responding"]}
+		}
+	}`
+	entries, err := parseNFSMountReports([]byte(duplicateSources))
+	if err != nil {
+		t.Fatalf("parseNFSMountReports: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("got %d entries, want 2", len(entries))
+	}
+	if entries[0].Report.Mount != "/mounted" || entries[1].Report.Mount != "/mounted.busy-20260101T000000Z" {
+		t.Fatalf("unexpected mount points: %+v", entries)
+	}
+	if len(entries[1].Report.Status.Flags) != 1 || entries[1].Report.Status.Flags[0] != "not responding" {
+		t.Fatalf("unexpected status flags: %+v", entries[1].Report.Status.Flags)
+	}
+	// Earlier mount with duplicate key must still be found by nfsMountParameters.
+	params, err := nfsMountParameters([]byte(duplicateSources), "/mounted")
+	if err != nil {
+		t.Fatalf("nfsMountParameters(/mounted): %v", err)
+	}
+	if params["port"] != "2049" {
+		t.Fatalf("port = %q, want 2049", params["port"])
+	}
+
+	// Empty and {} payloads decode cleanly to zero entries.
+	for _, empty := range []string{"", "   \n", "{}"} {
+		got, err := parseNFSMountReports([]byte(empty))
+		if err != nil || len(got) != 0 {
+			t.Fatalf("parseNFSMountReports(%q) = %v, %v; want empty, nil", empty, got, err)
+		}
+	}
+
+	// Malformed or non-object payloads return an error.
+	for _, bad := range []string{"{", "[]", "{} trailing"} {
+		if _, err := parseNFSMountReports([]byte(bad)); err == nil {
+			t.Errorf("parseNFSMountReports(%q) succeeded, want error", bad)
+		}
+	}
+}

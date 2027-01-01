@@ -435,6 +435,70 @@ func usage(u api.Usage, off string) string {
 	return humanBytes(u.Used) + " of " + humanBytes(u.Limit)
 }
 
+// orphanMount describes an orphaned, duplicate, or stale mount detected under
+// or alongside the daemon's mount root.
+type orphanMount struct {
+	Path   string
+	Reason string
+}
+
+// formatOrphanMountWarning renders a concise, read-only warning summarizing
+// any orphaned or stale mounts detected for `ovnfs status`.
+func formatOrphanMountWarning(orphans []orphanMount) string {
+	if len(orphans) == 0 {
+		return ""
+	}
+	const maxListed = 5
+	limit := min(len(orphans), maxListed)
+	details := make([]string, 0, limit)
+	for _, o := range orphans[:limit] {
+		details = append(details, fmt.Sprintf("%s (%s)", o.Path, o.Reason))
+	}
+	noun := "mounts"
+	if len(orphans) == 1 {
+		noun = "mount"
+	}
+	msg := fmt.Sprintf("%d orphaned or stale %s detected: %s", len(orphans), noun, strings.Join(details, ", "))
+	if len(orphans) > maxListed {
+		msg += fmt.Sprintf(" (+%d more)", len(orphans)-maxListed)
+	}
+	return msg
+}
+
+// printOrphanMountWarning writes the orphan-mount warning to w when any exist.
+func printOrphanMountWarning(w io.Writer, orphans []orphanMount) {
+	if msg := formatOrphanMountWarning(orphans); msg != "" {
+		fmt.Fprintf(w, "%s %s\n", paint(w, styleYellow, "warning:"), msg)
+	}
+}
+
+// statusAbsPath normalizes a configured --mount or --state path (which may be
+// relative, e.g. "./checkouts") to an absolute path, matching serve.go and guard.go.
+func statusAbsPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
+// statusFindOrphanMounts is findOrphanMounts; overridden in tests.
+var statusFindOrphanMounts = findOrphanMounts
+
+// statusMountOwnedByDefault reports whether an idle --state query targets
+// defaultMount while the default daemon at defaultState is live, so
+// `ovnfs --state <idle> status` does not falsely warn about the live default
+// daemon's healthy mount (covering Linux FUSE/NFS/CIFS and macOS SMB/TCP-NFS
+// mounts that do not encode a state socket path).
+func statusMountOwnedByDefault(mount, state string) bool {
+	return mount != "" && defaultMount != "" && defaultState != "" &&
+		statusAbsPath(state) != statusAbsPath(defaultState) &&
+		statusAbsPath(mount) == statusAbsPath(defaultMount) &&
+		accepting(defaultState)
+}
+
 // statusCmd prints the running daemon's identity and counts, or fails when none listens.
 type statusCmd struct{}
 
@@ -447,6 +511,9 @@ func (cmd *statusCmd) Run(c *cli) error {
 			out = stderr
 		}
 		fmt.Fprintln(out, paint(out, styleRed, "not running"))
+		if !c.json && c.mount != "" && !statusMountOwnedByDefault(c.mount, c.state) {
+			printOrphanMountWarning(stderr, statusFindOrphanMounts(statusAbsPath(c.mount), statusAbsPath(c.state), false))
+		}
 		return exitCode(1)
 	}
 	st, err := call[api.Status](c, "status", struct{}{})
@@ -455,6 +522,17 @@ func (cmd *statusCmd) Run(c *cli) error {
 	}
 	printStatus(stdout, stderr, &st, processBuild.Version)
 	printWarnings(st.Warnings)
+	mountRoot := st.Mount
+	if mountRoot == "" {
+		mountRoot = c.mount
+	}
+	stateDir := st.State
+	if stateDir == "" {
+		stateDir = c.state
+	}
+	if mountRoot != "" {
+		printOrphanMountWarning(stderr, statusFindOrphanMounts(statusAbsPath(mountRoot), statusAbsPath(stateDir), true))
+	}
 	return nil
 }
 
