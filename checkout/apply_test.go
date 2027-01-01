@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -325,4 +326,97 @@ func TestApplyDryRunCanceledKeepsNoSnapshot(t *testing.T) {
 	if n := len(f.ls().Snapshots); n != 0 {
 		t.Errorf("snapshots after a canceled dry run = %d, want 0", n)
 	}
+}
+
+// chmod sets a checkout file's mode through the overlay.
+func (f *fixture) chmod(checkout, p string, mode os.FileMode) {
+	f.t.Helper()
+	var s Session
+	if err := f.reg.Enter(checkout, &s); err != nil {
+		f.t.Fatal(err)
+	}
+	defer s.Done()
+	if err := s.FS.Chmod(p, mode); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// checkHostFile checks a folder file's text and whether it is executable.
+func checkHostFile(t *testing.T, name, data string, exec bool) {
+	t.Helper()
+	info, err := os.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(name)
+	if err != nil || string(got) != data || info.Mode()&0o100 != 0 != exec {
+		t.Errorf("%s = %q, mode %v, %v; want %q, executable %t", filepath.Base(name), got, info.Mode(), err, data, exec)
+	}
+}
+
+// TestApplyMergesTheExecutableBit checks that apply merges a file's mode
+// three-way, apart from its content: the checkout's chmod arrives although the
+// folder edited the text, which is then all the folder's merge has to add.
+func TestApplyMergesTheExecutableBit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("NTFS has no executable bit")
+	}
+	isolateGit(t)
+	f := newFixture(t)
+	dir := folder(t, map[string]string{"add.sh": "old\n", "drop.sh": "old\n", "both.sh": "1\n2\n3\n"})
+	if err := os.Chmod(filepath.Join(dir, "drop.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.newCheckout(dir, "c")
+	f.put("c", "new.sh", "x\n")
+	f.chmod("c", "new.sh", 0o755)
+	write(t, filepath.Join(dir, "new.sh"), "x\n")
+	f.chmod("c", "add.sh", 0o755)
+	f.chmod("c", "drop.sh", 0o644)
+	f.put("c", "both.sh", "ONE\n2\n3\n")
+	f.chmod("c", "both.sh", 0o755)
+	write(t, filepath.Join(dir, "add.sh"), "folder\n")
+	write(t, filepath.Join(dir, "drop.sh"), "folder\n")
+	write(t, filepath.Join(dir, "both.sh"), "1\n2\nTHREE\n")
+	ctx := context.Background()
+	want := []string{"add.sh", "both.sh", "drop.sh", "new.sh"}
+
+	dry, err := f.reg.Apply(ctx, api.ApplyArgs{Checkout: "c", DryRun: true})
+	if err != nil || !slices.Equal(dry.Merged, want) || len(dry.Conflicts) != 0 {
+		t.Fatalf("dry run = %+v, %v; want merged %v", dry, err, want)
+	}
+	checkHostFile(t, filepath.Join(dir, "add.sh"), "folder\n", false)
+	reply, err := f.reg.Apply(ctx, api.ApplyArgs{Checkout: "c"})
+	if err != nil || !slices.Equal(reply.Merged, want) || len(reply.Conflicts) != 0 {
+		t.Fatalf("apply = %+v, %v; want merged %v", reply, err, want)
+	}
+	checkHostFile(t, filepath.Join(dir, "add.sh"), "folder\n", true)
+	checkHostFile(t, filepath.Join(dir, "drop.sh"), "folder\n", false)
+	checkHostFile(t, filepath.Join(dir, "both.sh"), "ONE\n2\nTHREE\n", true)
+	checkHostFile(t, filepath.Join(dir, "new.sh"), "x\n", true)
+	again, err := f.reg.Apply(ctx, api.ApplyArgs{Checkout: "c"})
+	if err != nil || len(again.Applied) != 0 || len(again.Merged) != 0 || len(again.Conflicts) != 0 {
+		t.Errorf("second apply = %+v, %v; want nothing", again, err)
+	}
+}
+
+// TestApplyKeepsTheFoldersExecutableBit checks that content an apply brings
+// into a file does not undo a chmod made in the folder.
+func TestApplyKeepsTheFoldersExecutableBit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("NTFS has no executable bit")
+	}
+	isolateGit(t)
+	f := newFixture(t)
+	dir := folder(t, map[string]string{"run.sh": "old\n"})
+	f.newCheckout(dir, "c")
+	f.put("c", "run.sh", "new\n")
+	if err := os.Chmod(filepath.Join(dir, "run.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := f.reg.Apply(context.Background(), api.ApplyArgs{Checkout: "c"})
+	if err != nil || len(reply.Conflicts) != 0 {
+		t.Fatalf("apply = %+v, %v", reply, err)
+	}
+	checkHostFile(t, filepath.Join(dir, "run.sh"), "new\n", true)
 }

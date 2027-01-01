@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -212,6 +213,49 @@ func TestPullFolderSaysWhatItLeavesToGit(t *testing.T) {
 		// substring of a short Windows spelling of the same path.
 		if len(pull.Warnings) != 1 || !strings.Contains(pull.Warnings[0], want) || !strings.Contains(pull.Warnings[0], filepath.Base(dir)) {
 			t.Errorf("pull %s warned %q, want one naming %s and %q", name, pull.Warnings, dir, want)
+		}
+	}
+}
+
+// TestPullFolderMergesTheExecutableBit checks that a pull merges a file's mode
+// three-way too: a chmod on either side survives an edit of the other's.
+func TestPullFolderMergesTheExecutableBit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("NTFS has no executable bit")
+	}
+	isolateGit(t)
+	f := newFixture(t)
+	dir := folder(t, map[string]string{"folder.sh": "old\n", "checkout.sh": "old\n"})
+	f.newCheckout(dir, "c")
+	f.put("c", "folder.sh", "new\n")
+	f.chmod("c", "checkout.sh", 0o755)
+	if err := os.Chmod(filepath.Join(dir, "folder.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "checkout.sh"), "new\n")
+	// Added in both with the same text, executable only in the folder.
+	f.put("c", "new.sh", "new\n")
+	write(t, filepath.Join(dir, "new.sh"), "new\n")
+	if err := os.Chmod(filepath.Join(dir, "new.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reply, err := f.reg.PullFolder(context.Background(), api.PullArgs{Checkout: "c"})
+	if err != nil || len(reply.Conflicts) != 0 {
+		t.Fatalf("pull = %+v, %v", reply, err)
+	}
+	var s Session
+	if err := f.reg.Enter("c", &s); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Done()
+	for _, p := range []string{"folder.sh", "checkout.sh", "new.sh"} {
+		info, err := s.FS.Lstat(p)
+		if err != nil || info.Mode()&0o100 == 0 {
+			t.Errorf("checkout %s = %v, %v; want executable", p, info, err)
+		}
+		if got := f.read("c", p); got != "new\n" {
+			t.Errorf("checkout %s = %q, want %q", p, got, "new\n")
 		}
 	}
 }

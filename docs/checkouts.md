@@ -471,6 +471,8 @@ successful, conflict-free apply and retains it on errors or conflicts. A path
 the user left alone takes
 the checkout's version, and a text file changed on both sides is merged the
 way `git merge-file` merges it.
+The executable bit merges three-way apart from the content, in pull too: a
+`chmod` on either side survives edits made on the other.
 
 Where both sides changed the same lines, the file gets git-style conflict
 markers (`<<<<<<< folder` … `>>>>>>> checkout NAME`, in your

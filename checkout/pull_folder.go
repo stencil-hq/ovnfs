@@ -131,7 +131,7 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 			return fail(err)
 		}
 		base := against[c.Path]
-		o, reason, out := skipped, "", incoming
+		o, reason, next := skipped, "", leafBytes{theirs, incoming}
 		var before leafBytes
 		switch _, wasMarked := bases.marked[c.Path]; {
 		case wasMarked && regular(theirs) && hasMarkers(incoming):
@@ -140,14 +140,14 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 			// The folder holds what an apply left there: nothing new to merge.
 		default:
 			blob := func(f store.File) ([]byte, error) { return h.base.view.Content(c.Path, f.ID) }
-			if o, reason, out, before, err = mergeOverlay(h, c.Path, base, theirs, incoming, blob, s); err != nil {
+			if o, reason, next, before, err = mergeOverlay(h, c.Path, base, theirs, incoming, blob, s); err != nil {
 				return fail(err)
 			}
 		}
 		if settled := o != conflict && o != unresolved; settled && !args.DryRun {
 			if o != skipped {
 				placed = append(placed, c.Path)
-				if err := changes.placeAndRecordOverlay(h.fs, reply.Source, c.Path, before, leafBytes{theirs, out}); err != nil {
+				if err := changes.placeAndRecordOverlay(h.fs, reply.Source, c.Path, before, next); err != nil {
 					return fail(err)
 				}
 			}
