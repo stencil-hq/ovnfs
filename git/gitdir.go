@@ -95,6 +95,7 @@ func (r *Repo) MakeGitdir(gitdir, objects, index string) error {
 		{filepath.Join(r.GitDir, "config.worktree"), "config.worktree"},
 		{filepath.Join(r.CommonDir, "shallow"), "shallow"},
 		{filepath.Join(r.CommonDir, "info", "exclude"), filepath.Join("info", "exclude")},
+		{filepath.Join(r.GitDir, "info", "sparse-checkout"), filepath.Join("info", "sparse-checkout")},
 	}
 	for _, c := range copies {
 		dst := filepath.Join(gitdir, c.dst)
