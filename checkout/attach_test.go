@@ -53,6 +53,22 @@ func offerFixture(t *testing.T, src, dst *fixture, name string) (peer.Offer, api
 	return o, h
 }
 
+// TestForkOfAttachedCheckoutNamesNoFolder checks that a fork of a checkout
+// attached from another machine gets no warning naming a folder to land in:
+// land and apply refuse it, and its source folder is not on this machine.
+func TestForkOfAttachedCheckoutNamesNoFolder(t *testing.T) {
+	src, dst := newFixture(t), newFixture(t)
+	src.newCheckout(folder(t, map[string]string{"a.txt": "a"}), "app")
+	_, attached := offerFixture(t, src, dst, "app")
+	fork, err := dst.reg.Fork(context.Background(), api.ForkArgs{Checkout: attached.Name, Name: "child"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fork.Warnings) != 0 {
+		t.Fatalf("warnings = %q, want none", fork.Warnings)
+	}
+}
+
 // TestReattachKeepsCacheAndHandles exercises a warm lane both before and after a snapshot.
 func TestReattachKeepsCacheAndHandles(t *testing.T) {
 	for _, frozen := range []bool{false, true} {

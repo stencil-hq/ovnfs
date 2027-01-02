@@ -178,7 +178,7 @@ func TestJJForkGetsOwnWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fork.Checkout.JJ != "child" || len(fork.Warnings) != 0 {
+	if fork.Checkout.JJ != "child" || len(fork.Warnings) != 1 || strings.Contains(fork.Warnings[0], "jj") {
 		t.Fatalf("fork = %+v, warnings %v", fork.Checkout, fork.Warnings)
 	}
 	restored, err := f.reg.New(context.Background(), api.NewArgs{Snapshot: fork.Snapshot.ID, Name: "restored"})

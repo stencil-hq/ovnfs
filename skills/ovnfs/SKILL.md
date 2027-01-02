@@ -89,7 +89,10 @@ uncommitted edits instead of commits.
 - `ovnfs land NAME` puts the checkout's commits on the branch checked out in
   the folder, as committing there would have: the branch fast-forwards, its
   index follows, and the commits' files merge in with the folder's
-  uncommitted edits kept on top.
+  uncommitted edits kept on top. The folder is the SOURCE `ovnfs ls` shows:
+  for a fork, or a checkout opened on another checkout, still the original
+  folder, never the checkout it came from (see "Snapshots, forks and
+  rollback").
 - Land refuses while the checkout holds uncommitted source changes, which
   `rm` would discard: commit them and land again. `--skip-dirty` lands the
   commits and leaves those changes in the checkout; uncommitted changes to a
@@ -147,6 +150,14 @@ ovnfs drop s7                            # release a snapshot
 
 Snapshot IDs (`s7`) come from `ovnfs ls NAME`. Nothing rewrites a live
 checkout or folder in place.
+
+A fork, like `new` on a checkout's root, keeps its parent's SOURCE folder:
+`land` and `apply` write it there, not into the parent (they refuse a
+checkout attached from another machine). To bring a fork's commits into its
+parent, run `git fetch FORK_PATH HEAD` inside the parent, then merge, rebase
+or cherry-pick `FETCH_HEAD`. First commit the parent's uncommitted edits,
+stash them with `git stash -u`, or remove them: the fork started with them,
+and git refuses to overwrite them.
 
 ## Searching a checkout
 

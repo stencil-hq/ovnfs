@@ -1192,6 +1192,9 @@ func (r *Registry) Fork(ctx context.Context, args api.ForkArgs) (api.ForkReply, 
 		createErr = errors.Join(createErr, r.persistLocked())
 	} else {
 		childCheckout = r.checkoutLocked(created)
+		if created.base.view.Meta().Remote == nil {
+			warnings = append(warnings, landsInto(h.meta.Name, filepath.Join(r.config.Mount, h.meta.Name), childCheckout))
+		}
 	}
 	r.mu.Unlock()
 	r.emit(Event{Name: "snapshotted", Payload: map[string]any{"snapshot": result}})
@@ -1206,6 +1209,20 @@ func (r *Registry) Fork(ctx context.Context, args api.ForkArgs) (api.ForkReply, 
 		return api.ForkReply{}, coded(createErr)
 	}
 	return api.ForkReply{Snapshot: result, Checkout: childCheckout, Warnings: append([]string{}, warnings...)}, nil
+}
+
+// landsInto tells a fork's caller where land and apply put its work: a fork
+// sits on its parent's capture, so they write into the folder the parent was
+// opened on and never into the parent; git brings the commits there instead.
+// It names no merge: a fast-forward fails once the parent has committed, and
+// any merge fails on paths the parent still holds as the uncommitted edits the
+// fork started with.
+func landsInto(parent, parentPath string, child api.Checkout) string {
+	if !child.Git {
+		return fmt.Sprintf("apply writes %s into %s, not into checkout %s", child.Name, child.Source, parent)
+	}
+	return fmt.Sprintf("land and apply write %s into %s, not into checkout %s; `git -C %s fetch %s HEAD` brings its commits to %s as FETCH_HEAD, to merge, rebase or cherry-pick there",
+		child.Name, child.Source, parent, shellQuote(parentPath), shellQuote(child.Path), parent)
 }
 
 // upperState is what empty inspects of a checkout: its overlay, its upper

@@ -513,8 +513,11 @@ func TestNewInsideMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := child.Checkout; c.Name != "child" || c.Base != parent.Base || c.Source != parent.Source || c.Parent == "" || len(child.Warnings) != 1 {
+	if c := child.Checkout; c.Name != "child" || c.Base != parent.Base || c.Source != parent.Source || c.Parent == "" || len(child.Warnings) != 2 {
 		t.Fatalf("new on a checkout = %+v", child)
+	}
+	if w := child.Warnings[1]; !strings.Contains(w, "apply writes child into "+parent.Source+", not into checkout parent") {
+		t.Fatalf("warning = %q, want it to name the folder apply writes into", w)
 	}
 	if got := f.read("child", "a.txt"); got != "parent edit" {
 		t.Fatalf("child a.txt = %q", got)
