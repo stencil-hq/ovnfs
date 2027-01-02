@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"syscall"
 	"unicode/utf8"
@@ -78,8 +79,10 @@ func probeNames(dir string) (nameRule, error) {
 	if r.foldNorm, err = same("probe-\u00e9", "probe-e\u0301"); err != nil {
 		return r, err
 	}
+	// macOS Seatbelt can reject invalid UTF-8 with EPERM instead of EILSEQ.
 	switch err := created("probe-\xff\xfe"); {
-	case errors.Is(err, syscall.EILSEQ) || errors.Is(err, syscall.EINVAL):
+	case errors.Is(err, syscall.EILSEQ) || errors.Is(err, syscall.EINVAL) ||
+		runtime.GOOS == "darwin" && errors.Is(err, syscall.EPERM):
 		r.rejectInvalid = true
 	case err != nil:
 		return r, err
