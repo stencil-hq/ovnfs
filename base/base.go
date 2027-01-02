@@ -389,10 +389,30 @@ func (b *Base) Domains() *source.Domains { return b.domains }
 // Store returns the object store holding the capture's blobs.
 func (b *Base) Store() *store.Store { return b.config.Store }
 
+// UnavailableError reports a captured blob the base can no longer read from
+// its folder's git objects: the folder moved, or the object is gone. It wraps
+// the cause, so a missing object still matches os.ErrNotExist.
+type UnavailableError struct {
+	Path string
+	ID   store.OID
+	Err  error // nil when no repository holds Path
+}
+
+func (e *UnavailableError) Error() string {
+	msg := fmt.Sprintf("content of %s (%s) is no longer available", e.Path, e.ID)
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *UnavailableError) Unwrap() error { return e.Err }
+
 // Blob reads a captured blob: from the store, else from the git objects of the
 // repository holding p, else (remote bases) from the source machine. A leaf a
 // directory rename moved to p (overlay.Entry.Redirect) keeps the blob of its
 // old path, so the capture's other repositories are asked when p's lacks it.
+// A blob no repository yields is an [*UnavailableError].
 func (b *Base) Blob(p string, id store.OID) ([]byte, error) {
 	if b.config.Store.Has(id) {
 		return b.config.Store.ReadBlob(id)
@@ -416,11 +436,15 @@ func (b *Base) Blob(p string, id store.OID) ([]byte, error) {
 	}
 	b.objectsMu.Lock()
 	defer b.objectsMu.Unlock()
-	err := fmt.Errorf("content of %s (%s) is no longer available", p, id)
+	var cause error
 	if top != "" {
-		var data []byte
-		if data, err = b.repoBlob(top, repo, id); err == nil || overridden {
-			return data, err
+		data, err := b.repoBlob(top, repo, id)
+		if err == nil {
+			return data, nil
+		}
+		cause = err
+		if overridden {
+			return nil, &UnavailableError{Path: p, ID: id, Err: cause}
 		}
 	}
 	for _, r := range b.index.repos {
@@ -430,7 +454,7 @@ func (b *Base) Blob(p string, id store.OID) ([]byte, error) {
 			}
 		}
 	}
-	return nil, err
+	return nil, &UnavailableError{Path: p, ID: id, Err: cause}
 }
 
 // repoBlob reads blob id from the git objects of the work tree at top, whose
