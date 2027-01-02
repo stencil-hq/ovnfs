@@ -32,7 +32,8 @@ const (
 )
 
 // Labels name the sides on the conflict marker lines (-L in git merge-file).
-// An empty label leaves the marker bare, as `-L ""` does.
+// An empty label still leaves git's separating space on the marker line:
+// `git merge-file -L ""` writes "<<<<<<< \n", not "<<<<<<<\n".
 type Labels struct {
 	Ours, Base, Theirs string
 }
@@ -282,13 +283,20 @@ func (m *merger) writeConflict(out []byte, r region) []byte {
 	if m.markersNeedCR(r) {
 		eol = []byte("\r\n")
 	}
-	marker := func(c byte, label string) {
+	// sideMarker writes "<<<<<<< label" or ">>>>>>> label": git always writes
+	// the space before the label, even when the label is empty.
+	sideMarker := func(c byte, label string) {
 		for range markerSize {
 			out = append(out, c)
 		}
-		if label != "" {
-			out = append(out, ' ')
-			out = append(out, label...)
+		out = append(out, ' ')
+		out = append(out, label...)
+		out = append(out, eol...)
+	}
+	// separator writes "=======": git never writes a space after it.
+	separator := func() {
+		for range markerSize {
+			out = append(out, '=')
 		}
 		out = append(out, eol...)
 	}
@@ -302,15 +310,15 @@ func (m *merger) writeConflict(out []byte, r region) []byte {
 			out = append(out, eol...)
 		}
 	}
-	marker('<', m.opts.Labels.Ours)
+	sideMarker('<', m.opts.Labels.Ours)
 	section(m.o[r.O0:r.O1])
 	if m.opts.Style != StyleMerge {
-		marker('|', m.opts.Labels.Base)
+		sideMarker('|', m.opts.Labels.Base)
 		section(m.b[r.B0:r.B1])
 	}
-	marker('=', "")
+	separator()
 	section(m.t[r.T0:r.T1])
-	marker('>', m.opts.Labels.Theirs)
+	sideMarker('>', m.opts.Labels.Theirs)
 	return out
 }
 
