@@ -103,6 +103,9 @@ type Base struct {
 	domains   *source.Domains
 	objectsMu sync.Mutex
 	objects   map[string]*git.Objects // object readers by work tree top
+	// contentSizes holds, by index node, the length of the captured content a
+	// changed source file is served from (capturedSize).
+	contentSizes sync.Map
 	// Sorted roots that can affect all snapshots, the cache fence, or a
 	// nested Git copy, respectively.
 	cacheRoots  []string
@@ -403,6 +406,36 @@ func (b *Base) Blob(p string, id store.OID) ([]byte, error) {
 		}
 		return b.config.Store.ReadBlob(id)
 	}
+	var data []byte
+	err := b.inRepos(p, id, func(objects *git.Objects) (err error) {
+		data, err = objects.Blob(string(id))
+		return err
+	})
+	return data, err
+}
+
+// blobSize is the length of captured blob id of p, read from the store or the
+// object header in the repositories Blob reads it from. A remote base's blob
+// not yet fetched has no size here.
+func (b *Base) blobSize(p string, id store.OID) (int64, error) {
+	if b.config.Store.Has(id) {
+		return b.config.Store.Size(id)
+	}
+	if b.remote != nil {
+		return 0, fmt.Errorf("content of %s (%s) is not fetched", p, id)
+	}
+	var size int64
+	err := b.inRepos(p, id, func(objects *git.Objects) (err error) {
+		size, err = objects.Size(string(id))
+		return err
+	})
+	return size, err
+}
+
+// inRepos runs read on the git objects of the repository holding p, then of
+// the capture's other repositories, until one succeeds; an overridden origin
+// is the only one asked.
+func (b *Base) inRepos(p string, id store.OID, read func(*git.Objects) error) error {
 	repo := b.domains.RepoOf(p)
 	top := ""
 	origin, overridden := "", false
@@ -418,24 +451,27 @@ func (b *Base) Blob(p string, id store.OID) ([]byte, error) {
 	defer b.objectsMu.Unlock()
 	err := fmt.Errorf("content of %s (%s) is no longer available", p, id)
 	if top != "" {
-		var data []byte
-		if data, err = b.repoBlob(top, repo, id); err == nil || overridden {
-			return data, err
+		var objects *git.Objects
+		if objects, err = b.repoObjects(top, repo); err == nil {
+			err = read(objects)
+		}
+		if err == nil || overridden {
+			return err
 		}
 	}
 	for _, r := range b.index.repos {
 		if other := filepath.Join(b.meta.Dir, filepath.FromSlash(r.Path)); other != top {
-			if data, otherErr := b.repoBlob(other, nil, id); otherErr == nil {
-				return data, nil
+			if objects, otherErr := b.repoObjects(other, nil); otherErr == nil && read(objects) == nil {
+				return nil
 			}
 		}
 	}
-	return nil, err
+	return err
 }
 
-// repoBlob reads blob id from the git objects of the work tree at top, whose
-// repository is repo when that is open already. The caller holds objectsMu.
-func (b *Base) repoBlob(top string, repo *git.Repo, id store.OID) ([]byte, error) {
+// repoObjects opens the git objects of the work tree at top, whose repository
+// is repo when that is open already. The caller holds objectsMu.
+func (b *Base) repoObjects(top string, repo *git.Repo) (*git.Objects, error) {
 	objects := b.objects[top]
 	if objects == nil {
 		var err error
@@ -452,7 +488,7 @@ func (b *Base) repoBlob(top string, repo *git.Repo, id store.OID) ([]byte, error
 		}
 		b.objects[top] = objects
 	}
-	return objects.Blob(string(id))
+	return objects, nil
 }
 
 // Bottom exposes the immutable base through the overlay read-only interface,

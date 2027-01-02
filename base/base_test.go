@@ -194,6 +194,40 @@ func TestSourceFallbackPreservesCapturedMtime(t *testing.T) {
 	}
 }
 
+// TestSourceFallbackPresentsBlobSize covers a capture that paired a converted
+// file's stat data with its index blob, as one taken without the core.autocrlf
+// of git's system config did: once the folder's file changes, the captured
+// blob must be presented at its own size, not padded to the file's.
+func TestSourceFallbackPresentsBlobSize(t *testing.T) {
+	repo, dir := repository(t)
+	runGit(t, dir, "config", "core.autocrlf", "true")
+	writeTestFile(t, filepath.Join(dir, "source.txt"), "fork source\r\n")
+	runGit(t, dir, "add", "source.txt")
+	if status := runGit(t, dir, "status", "--porcelain"); status != "" {
+		t.Fatalf("CRLF rewrite is not clean: %q", status)
+	}
+	// The capture no longer sees the conversion, so it takes the index blob.
+	runGit(t, dir, "config", "--unset", "core.autocrlf")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	b, _ := createTestBase(t, repo, nil)
+	if got := b.Stats().Hashed; got != 0 {
+		t.Fatalf("hashed %d files, want the index blob taken", got)
+	}
+	writeTestFile(t, filepath.Join(dir, "source.txt"), "donor changed\r\n")
+	got := readBase(t, b, "source.txt")
+	if got != "fork source\n" {
+		t.Fatalf("source = %q", got)
+	}
+	info, err := b.Bottom(nil).Lstat("source.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != int64(len(got)) {
+		t.Fatalf("size = %d, content is %d bytes", info.Size(), len(got))
+	}
+}
+
 // TestForkTimeUsesUTC verifies creation and restart normalize timestamps without changing instants.
 func TestForkTimeUsesUTC(t *testing.T) {
 	repo, _ := repository(t)

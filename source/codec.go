@@ -26,10 +26,13 @@ import (
 
 // Formats of the capture metadata files; the version is part of the magic.
 // Version 2 of a capture added each repository's module; version 1 is still read.
+// Version 2 of the stat cache drops version 1's, which on Windows may hold index
+// blob ids for files git converts: they were taken without Git for Windows'
+// system config, where core.autocrlf is set.
 const (
 	resultMagic    = "ovnfs-capture-2\n"
 	resultMagicV1  = "ovnfs-capture-1\n"
-	statCacheMagic = "ovnfs-stat-1\n"
+	statCacheMagic = "ovnfs-stat-2\n"
 )
 
 // errCorrupt reports capture metadata that does not decode.
