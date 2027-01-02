@@ -663,14 +663,15 @@ func (cmd *applyCmd) Run(c *cli) error {
 	return nil
 }
 
-// landCmd puts a checkout's commits on the branch checked out in its folder
-// and fails when it refused to.
+// landCmd puts a checkout's commits on the branch checked out in its folder,
+// or in another checkout, and fails when it refused to.
 type landCmd struct {
 	Checkout  string `arg:"" name:"CHECKOUT" help:"checkout whose commits to land" completion-predictor:"checkout"`
 	DryRun    bool   `name:"dry-run" help:"report without writing"`
 	Markers   bool   `name:"markers" help:"where a file conflicts with the folder's uncommitted edits, write conflict markers there instead of refusing"`
 	Rebase    bool   `name:"rebase" help:"replay a clean checkout's commits onto the moved branch without rewriting the checkout"`
 	SkipDirty bool   `name:"skip-dirty" help:"land the commits although the checkout holds uncommitted changes, leaving those there"`
+	Into      string `name:"into" placeholder:"CHECKOUT" help:"land on the branch checked out in this checkout instead of the folder" completion-predictor:"checkout"`
 }
 
 func (cmd *landCmd) Run(c *cli) error {
@@ -678,13 +679,18 @@ func (cmd *landCmd) Run(c *cli) error {
 	if err != nil {
 		return err
 	}
-	a := api.LandArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Markers: cmd.Markers, Rebase: cmd.Rebase, SkipDirty: cmd.SkipDirty, Touch: touch}
+	a := api.LandArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Markers: cmd.Markers, Rebase: cmd.Rebase, SkipDirty: cmd.SkipDirty, Touch: touch, Into: cmd.Into}
 	r, err := call[api.LandReply](c, "land", a)
 	if err != nil {
 		err = c.predates(c.predates(err, true, "land", "land"), a.Rebase, "land.rebase", "land --rebase")
+		err = c.predates(err, a.Into != "", "land.into", "land --into")
 		return c.predates(err, a.SkipDirty, "land.skip_dirty", "land --skip-dirty")
 	}
-	again := paint(stderr, styleAccent, "ovnfs land "+a.Checkout)
+	command, target := "ovnfs land "+a.Checkout, "the folder"
+	if a.Into != "" {
+		command, target = command+" --into "+a.Into, "checkout "+a.Into
+	}
+	again := paint(stderr, styleAccent, command)
 	if c.json {
 		if len(r.Conflicts) != 0 {
 			return exitCode(1)
@@ -707,9 +713,15 @@ func (cmd *landCmd) Run(c *cli) error {
 				plural(len(r.Conflicts), "file conflicts", "files conflict"), r.Source)
 			return exitCode(1)
 		}
+		if a.Into != "" {
+			fmt.Fprintf(stderr, "%s: %s with uncommitted changes in %s; run `%s` there, then `%s`, then `%s` there, which writes the conflict markers\n",
+				paint(stderr, styleYellow, "nothing landed"), plural(len(r.Conflicts), "file conflicts", "files conflict"), r.Source,
+				paint(stderr, styleAccent, "git stash -u"), again, paint(stderr, styleAccent, "git stash pop"))
+			return exitCode(1)
+		}
 		line := fmt.Sprintf("%s: %s with uncommitted changes in %s; `%s` writes conflict markers there to resolve, then `%s`",
 			paint(stderr, styleYellow, "nothing landed"), plural(len(r.Conflicts), "file conflicts", "files conflict"), r.Source,
-			paint(stderr, styleAccent, "ovnfs land "+a.Checkout+" --markers"), again)
+			paint(stderr, styleAccent, command+" --markers"), again)
 		if r.Pullable {
 			line += fmt.Sprintf("; or `%s` merges those changes into the checkout, to resolve them there first", paint(stderr, styleAccent, "ovnfs pull "+a.Checkout))
 		}
@@ -717,7 +729,7 @@ func (cmd *landCmd) Run(c *cli) error {
 		return exitCode(1)
 	case len(r.Conflicts) != 0:
 		if a.Rebase {
-			fmt.Fprintln(stderr, "the folder changed during the replay merge; its branch did not move; inspect its uncommitted edits before retrying")
+			fmt.Fprintf(stderr, "%s changed during the replay merge; its branch did not move; inspect its uncommitted edits before retrying\n", target)
 			return exitCode(1)
 		}
 		// Markers were asked for, or the folder changed under an atomic merge.
@@ -729,7 +741,7 @@ func (cmd *landCmd) Run(c *cli) error {
 			fmt.Fprintf(stderr, "nothing to land: replay produced no new commits; checkout %s is unchanged\n", a.Checkout)
 			return nil
 		}
-		if r.Left == 0 {
+		if r.Left == 0 || a.Into != "" {
 			fmt.Fprintf(stderr, "%s: %s holds no commit beyond %s\n", paint(stderr, styleYellow, "nothing to land"), a.Checkout, r.Branch)
 			printPurge(a.Checkout, r.Purge)
 			return nil
@@ -744,7 +756,10 @@ func (cmd *landCmd) Run(c *cli) error {
 	if r.ReplayedFrom != "" {
 		fmt.Fprintf(stderr, "replayed from %s; checkout %s still holds the original commits\n", abbrev(r.ReplayedFrom, 12), a.Checkout)
 	}
-	if r.Left > 0 {
+	switch {
+	case r.Left > 0 && a.Into != "":
+		fmt.Fprintf(stderr, "%s in %s outside those commits\n", paint(stderr, styleYellow, plural(r.Left, "path stays changed", "paths stay changed")), a.Checkout)
+	case r.Left > 0:
 		fmt.Fprintf(stderr, "%s in %s outside those commits; `%s` merges them as uncommitted edits\n",
 			paint(stderr, styleYellow, plural(r.Left, "path stays changed", "paths stay changed")), a.Checkout, paint(stderr, styleAccent, "ovnfs apply "+a.Checkout))
 	}

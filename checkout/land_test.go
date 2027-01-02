@@ -39,12 +39,19 @@ func newLandFixture(t *testing.T, rev string) *landFixture {
 // commit writes files in the checkout and commits exactly them there.
 func (f *landFixture) commit(message string, files map[string]string) string {
 	f.t.Helper()
+	return f.commitIn("work", f.work, message, files)
+}
+
+// commitIn writes files in checkout name and commits exactly them there, with
+// work as the work tree git reads them from.
+func (f *landFixture) commitIn(name, work, message string, files map[string]string) string {
+	f.t.Helper()
 	git := func(args ...string) string {
-		return gitRun(f.t, f.work, append([]string{"--git-dir", f.gitdir("work"), "--work-tree", f.work}, args...)...)
+		return gitRun(f.t, work, append([]string{"--git-dir", f.gitdir(name), "--work-tree", work}, args...)...)
 	}
 	for p, data := range files {
-		f.put("work", p, data)
-		write(f.t, filepath.Join(f.work, p), data)
+		f.put(name, p, data)
+		write(f.t, filepath.Join(work, p), data)
 		git("add", p)
 	}
 	git("commit", "-qm", message)

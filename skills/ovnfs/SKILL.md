@@ -90,6 +90,11 @@ uncommitted edits instead of commits.
   the folder, as committing there would have: the branch fast-forwards, its
   index follows, and the commits' files merge in with the folder's
   uncommitted edits kept on top.
+- `ovnfs land NAME --into OTHER` lands on the branch of checkout OTHER
+  instead of the folder: a part forked from a PR's checkout goes back onto
+  that checkout's branch. Only the commits reach OTHER, and its uncommitted
+  edits stay; work in progress the part inherited unchanged needs no commit.
+  On a conflict: `git stash -u` in OTHER, land again, `git stash pop` there.
 - Land refuses while the checkout holds uncommitted source changes, which
   `rm` would discard: commit them and land again. `--skip-dirty` lands the
   commits and leaves those changes in the checkout; uncommitted changes to a

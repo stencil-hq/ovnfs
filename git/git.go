@@ -279,6 +279,21 @@ func (r *Repo) Contains(ctx context.Context, tip, commit string) (contained bool
 	return contained, err
 }
 
+// Has reports whether r's object database, its alternates included, holds the
+// object named by the full ID id.
+func (r *Repo) Has(id string) (bool, error) {
+	oid, err := object.ParseIDFormat(r.repo.Format, id)
+	if err != nil {
+		return false, err
+	}
+	objects, err := r.repo.OpenObjects()
+	if err != nil {
+		return false, err
+	}
+	defer objects.Close()
+	return objects.Has(oid), nil
+}
+
 // commitIDs resolves two commit names.
 func commitIDs(s *rev.Source, a, b string) (object.ID, object.ID, error) {
 	var ids [2]object.ID

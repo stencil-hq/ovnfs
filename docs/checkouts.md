@@ -543,6 +543,43 @@ late ref failure leaves any merged files as uncommitted edits rather than
 advancing the branch against a different tip. `apply CHECKOUT --branch NAME`
 can create or fast-forward a branch that is not checked out, touching no file.
 
+### Landing into another checkout: `land --into`
+
+`land CHECKOUT --into OTHER` puts the commits on the branch checked out in
+checkout OTHER instead of the folder's: a part of a larger change, forked from
+the checkout that holds it, goes back onto that checkout's branch. OTHER's
+branch fast-forwards to CHECKOUT's HEAD, its index follows, and the files those
+commits change merge into OTHER against its HEAD, with the line endings git
+checks them out with there (OTHER's `core.autocrlf` and `core.eol`, and the
+`text` and `eol` attributes the commits carry); a file OTHER holds with LF
+line endings keeps them. A file OTHER left alone takes
+CHECKOUT's version, OTHER's uncommitted edits stay on top, and a file the
+commits leave as OTHER holds it, such as an edit a fork inherited and
+committed unchanged, is no conflict. A submodule's new commit stays for
+`git submodule update` there. The folder is not written.
+
+Only the commits reach OTHER. A version of a path CHECKOUT holds as it
+started (a fork's as its parent had it) does not count as its uncommitted
+change: a fork may commit part of the work in progress it inherited, with
+`git add -p` too, and the rest stays wherever OTHER keeps it, uncommitted,
+stashed or gone. A file it changed beyond what it inherited counts as a whole.
+Any other uncommitted version counts, as in a land into the
+folder, except that the folder's edits a [pull](#pulling-the-folder-in-pull)
+merged into CHECKOUT count too, so they never reach OTHER.
+
+The refusals of a land into the folder hold for OTHER in its place: a detached
+HEAD there, a branch holding commits CHECKOUT's are not based on (as for a
+checkout that never held that branch's commit), staged changes on the commits'
+paths, and conflicting files. On a conflict, run `git stash -u` in OTHER, land
+again, then `git stash pop` there: git writes the conflict markers and keeps
+the stash until they are resolved. `--markers` is refused with `--into`.
+`--rebase` replays the commits onto OTHER's moved branch, and `--skip-dirty`
+and `--dry-run` work as without `--into`. Both checkouts are on this machine,
+with git directories of the same repository, and a commit touching a path
+outside CHECKOUT's source paths is refused, as is a Git LFS file CHECKOUT
+holds as it started whose committed pointer names another object. Such a land
+never marks CHECKOUT stale, since its folder does not hold the commits.
+
 ## Pulling the folder in: `pull`
 
 `pull CHECKOUT [--dry-run]` is apply in reverse: it merges into the checkout
